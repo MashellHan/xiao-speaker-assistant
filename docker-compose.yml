@@ -4,10 +4,10 @@ services:
     container_name: xiao-speaker-assistant
     restart: unless-stopped
     ports:
-      - "127.0.0.1:4397:4397"
-      - "4399:4399"
+      - "${XSA_CONSOLE_BIND:-0.0.0.0}:${XSA_CONSOLE_PORT:-4397}:4397"
+      - "${XSA_WS_PORT:-4399}:4399"
     environment:
-      # Configure one LLM API key (recommended for Docker: openai_compatible or gemini_api)
+      # Configure one LLM API key (recommended for NAS/Docker: openai_compatible or gemini_api)
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - GEMINI_API_KEY=${GEMINI_API_KEY:-}
       # Optional pluggable web search (Tavily or self-hosted SearXNG)
@@ -19,10 +19,11 @@ services:
       - XSA_SPEAKER_TOKEN=${XSA_SPEAKER_TOKEN:-}
       - XSA_RELAY_TOKEN=${XSA_RELAY_TOKEN:-}
       - XSA_RELAY_HOST_TOKEN=${XSA_RELAY_HOST_TOKEN:-}
-      # Remote Web Console login password (required when accessed across Docker bridge)
+      # Remote Web Console login password (required when accessed from LAN/Docker bridge)
       - XSA_CONSOLE_PASSWORD=${XSA_CONSOLE_PASSWORD:-}
       - HOME=/data
+      - TZ=${TZ:-Asia/Shanghai}
     volumes:
-      - ./data:/data
-      - ./models:/app/models
-    command: ["--config", "/data/config.yaml", "serve", "--mcp-host", "0.0.0.0", "--asr", "sense_voice"]
+      - ${XSA_DATA_DIR:-./data}:/data
+      - ${XSA_MODELS_DIR:-./models}:/app/models
+    command: ["--config", "/data/config.yaml", "serve", "--mode", "lan_nas", "--mcp-host", "0.0.0.0", "--asr", "sense_voice"]

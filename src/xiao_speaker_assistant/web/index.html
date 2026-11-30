@@ -203,6 +203,156 @@
 
         <div class="two-col">
           <div class="stack">
+            <section class="card" aria-labelledby="heading-connection">
+              <div class="card-header">
+                <div class="card-header-title">
+                  <div class="icon-box" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><line x1="12" y1="20" x2="12.01" y2="20"/></svg>
+                  </div>
+                  <div>
+                    <h2 id="heading-connection">连接模式与部署配置</h2>
+                    <span class="card-meta">同一页面切换局域网电脑直连、局域网 NAS Docker 与跨网中继，自动生成启动与音箱切换命令</span>
+                  </div>
+                </div>
+                <span class="badge badge--accent" id="connRuntimeBadge">lan_pc</span>
+              </div>
+              <div class="card-pad">
+                <div class="conn-mode-grid" id="connModeCards" role="radiogroup" aria-label="选择连接模式">
+                  <button type="button" class="conn-mode-card" data-conn-mode="lan_pc" role="radio" aria-checked="true">
+                    <div class="conn-mode-head">
+                      <strong>局域网电脑直连</strong>
+                      <span class="badge badge--success">推荐 · 极低延迟</span>
+                    </div>
+                    <p class="conn-mode-desc">家里常开电脑（Mac / Windows / Linux）与音箱同局域网直连，24kHz 高清无中继跳数</p>
+                  </button>
+                  <button type="button" class="conn-mode-card" data-conn-mode="lan_nas" role="radio" aria-checked="false">
+                    <div class="conn-mode-head">
+                      <strong>局域网 NAS Docker</strong>
+                      <span class="badge">24×7 低功耗</span>
+                    </div>
+                    <p class="conn-mode-desc">群晖 / 飞牛 / 极空间 / 威联通运行 Docker 容器，全天候局域网直连音箱</p>
+                  </button>
+                  <button type="button" class="conn-mode-card" data-conn-mode="wan_relay" role="radio" aria-checked="false">
+                    <div class="conn-mode-head">
+                      <strong>跨网中继模式</strong>
+                      <span class="badge">异地远程</span>
+                    </div>
+                    <p class="conn-mode-desc">主机与音箱异地分网时通过加密中继（wss:// + SSH 隧道）稳定互通</p>
+                  </button>
+                </div>
+
+                <div id="connRestartBanner" class="conn-restart-note" hidden>
+                  配置已切换为 <strong id="connConfiguredModeLabel"></strong>（当前运行模式：<span id="connRunningModeLabel" class="num"></span>），重启网关并按下方命令切换音箱指向即可生效。
+                </div>
+
+                <form id="connectionForm" class="conn-form">
+                  <div class="form-grid">
+                    <!-- Common speaker IP (for one-line deploy command generation) -->
+                    <div class="field field--full">
+                      <label for="connSpeakerHost">音箱局域网 IP（可选，用于生成一键切换音箱命令）</label>
+                      <input id="connSpeakerHost" type="text" placeholder="例如：192.168.1.50 或 oh2p.local" autocomplete="off">
+                    </div>
+
+                    <!-- Mode 1: LAN PC -->
+                    <div class="field" data-conn-section="lan_pc">
+                      <label for="connLanHost">电脑局域网 IP / 主机名（留空自动探测）</label>
+                      <input id="connLanHost" type="text" placeholder="例如：192.168.1.10" autocomplete="off">
+                    </div>
+                    <div class="field" data-conn-section="lan_pc">
+                      <label for="connLanPort">电脑 WebSocket 端口</label>
+                      <input id="connLanPort" type="number" min="1" max="65535" value="4399">
+                    </div>
+
+                    <!-- Mode 2: LAN NAS -->
+                    <div class="field" data-conn-section="lan_nas" hidden>
+                      <label for="connNasHost">NAS 局域网 IP / 域名</label>
+                      <input id="connNasHost" type="text" placeholder="例如：192.168.1.20 或 nas.local" autocomplete="off">
+                    </div>
+                    <div class="field" data-conn-section="lan_nas" hidden>
+                      <label for="connNasPort">NAS 语音端口 (WS)</label>
+                      <input id="connNasPort" type="number" min="1" max="65535" value="4399">
+                    </div>
+                    <div class="field" data-conn-section="lan_nas" hidden>
+                      <label for="connNasConsolePort">NAS 控制台端口 (HTTP)</label>
+                      <input id="connNasConsolePort" type="number" min="1" max="65535" value="4397">
+                    </div>
+                    <div class="field" data-conn-section="lan_nas" hidden>
+                      <label for="connNasNetMode">Docker 网络模式</label>
+                      <select id="connNasNetMode">
+                        <option value="bridge">bridge（端口映射 · 通用推荐）</option>
+                        <option value="host">host（宿主机网络 · Linux NAS 零转发）</option>
+                      </select>
+                    </div>
+                    <div class="field" data-conn-section="lan_nas" hidden>
+                      <label for="connNasDataDir">NAS 数据持久化目录</label>
+                      <input id="connNasDataDir" type="text" value="./data" placeholder="/volume1/docker/nomi/data" autocomplete="off">
+                    </div>
+                    <div class="field" data-conn-section="lan_nas" hidden>
+                      <label for="connNasModelsDir">NAS 语音模型目录</label>
+                      <input id="connNasModelsDir" type="text" value="./models" placeholder="/volume1/docker/nomi/models" autocomplete="off">
+                    </div>
+
+                    <!-- Mode 3: WAN Relay -->
+                    <div class="field field--full" data-conn-section="wan_relay" hidden>
+                      <label for="connRelayUrl">中继服务器地址（ws:// 或 wss://）</label>
+                      <input id="connRelayUrl" type="text" placeholder="例如：wss://relay.example.com/xsa" autocomplete="off">
+                    </div>
+                    <div class="field" data-conn-section="wan_relay" hidden>
+                      <label for="connRelayTokenEnv">中继 Token 环境变量名</label>
+                      <input id="connRelayTokenEnv" type="text" value="XSA_RELAY_TOKEN" autocomplete="off">
+                    </div>
+                    <div class="field" data-conn-section="wan_relay" hidden>
+                      <label>同时保留局域网直连端口</label>
+                      <label class="wake-inline-check" style="margin-top: var(--spacing-2);">
+                        <input id="connRelayAlsoLocal" type="checkbox" checked>
+                        <span>允许局域网设备同时直连</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="form-footer">
+                    <span class="card-meta" id="connDetectedIpHint">保存后原子写入 config.yaml</span>
+                    <button type="submit" class="btn btn--primary" id="saveConnectionBtn">保存连接模式</button>
+                  </div>
+                </form>
+
+                <div id="connDraftNotice" class="conn-draft-note" hidden>
+                  正在编辑未保存的模式配置，点击上方「保存连接模式」后自动刷新下方音箱与主机命令。
+                </div>
+
+                <div class="conn-output-box" id="connOutputBox">
+                  <div class="conn-cmd-block">
+                    <div class="conn-cmd-head">
+                      <span>音箱目标地址 (<code class="num">/data/xiaoai-agent/server.txt</code>)</span>
+                      <button type="button" class="btn btn--ghost btn--sm" data-copy-target="connSpeakerUrlOut">复制</button>
+                    </div>
+                    <pre class="conn-code num" id="connSpeakerUrlOut"></pre>
+                  </div>
+                  <div class="conn-cmd-block">
+                    <div class="conn-cmd-head">
+                      <span>一键切换音箱连接（同局域网 SSH 执行）</span>
+                      <button type="button" class="btn btn--ghost btn--sm" data-copy-target="connDeployCmdOut">复制</button>
+                    </div>
+                    <pre class="conn-code num" id="connDeployCmdOut"></pre>
+                  </div>
+                  <div class="conn-cmd-block">
+                    <div class="conn-cmd-head">
+                      <span>主机端启动命令</span>
+                      <button type="button" class="btn btn--ghost btn--sm" data-copy-target="connHostCmdOut">复制</button>
+                    </div>
+                    <pre class="conn-code num" id="connHostCmdOut"></pre>
+                  </div>
+                  <details class="conn-compose-details" id="connNasComposeDetails" hidden>
+                    <summary class="conn-compose-summary">
+                      <span>查看 NAS 专用 <code class="num">docker-compose.yml</code></span>
+                      <button type="button" class="btn btn--ghost btn--sm" data-copy-target="connNasComposeOut">复制 YAML</button>
+                    </summary>
+                    <pre class="conn-code num" id="connNasComposeOut"></pre>
+                  </details>
+                </div>
+              </div>
+            </section>
+
             <section class="card" aria-labelledby="heading-settings">
               <div class="card-header">
                 <div class="card-header-title">

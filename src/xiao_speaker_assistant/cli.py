@@ -207,6 +207,12 @@ def cmd_init(config_path: str | Path | None = None, *, force: bool = False) -> i
 
 def cmd_doctor(config: AppConfig) -> int:
     print("Xiao Speaker Assistant configuration check:")
+    print(
+        f"  Connection mode:  {config.connection.mode} "
+        f"(lan={config.connection.lan_host or 'auto'}:{config.connection.lan_port}, "
+        f"nas={config.connection.nas_host or 'unset'}:{config.connection.nas_port}, "
+        f"relay={config.connection.relay_url or 'unset'})"
+    )
     print(f"  Speaker model:    {config.speaker.model} (ws://{config.speaker.ws_host}:{config.speaker.ws_port})")
     print(f"  TTS provider:     {config.speaker.tts_provider} ({config.speaker.tts_sample_rate} Hz)")
     print(
@@ -441,6 +447,42 @@ async def _serve_async(config: AppConfig, args: argparse.Namespace) -> None:
     if effective_config_path is None and Path("config.yaml").is_file():
         effective_config_path = Path("config.yaml").resolve()
 
+    cli_mode = getattr(args, "mode", None)
+    cli_relay = getattr(args, "relay", None)
+    is_serve_cmd = getattr(args, "command", None) == "serve"
+    if is_serve_cmd:
+        if cli_mode:
+            active_config.connection.mode = cli_mode
+        elif cli_relay:
+            active_config.connection.mode = "wan_relay"
+        if cli_relay:
+            active_config.connection.relay_url = cli_relay
+    effective_mode = active_config.connection.mode
+    effective_relay_url = cli_relay or (
+        active_config.connection.relay_url.strip() if (is_serve_cmd and effective_mode == "wan_relay") else ""
+    )
+    effective_relay_token_env = (
+        getattr(args, "relay_token_env", None)
+        or active_config.connection.relay_token_env
+        or "XSA_RELAY_TOKEN"
+    )
+    if is_serve_cmd and effective_mode == "wan_relay" and not effective_relay_url:
+        raise ValueError(
+            "Connection mode is 'wan_relay' but no relay URL was configured. "
+            "Set `connection.relay_url` in config.yaml or pass `--relay wss://...`."
+        )
+    # Preserve legacy `speaker.ws_port` overrides when `connection.lan_port`/`nas_port` wasn't explicitly set.
+    if is_serve_cmd and not getattr(args, "port", None):
+        has_custom_ws_port = "ws_port" in active_config.speaker.model_fields_set
+        if effective_mode == "lan_pc" and (
+            "lan_port" in active_config.connection.model_fields_set or not has_custom_ws_port
+        ):
+            active_config.speaker.ws_port = active_config.connection.lan_port
+        elif effective_mode == "lan_nas" and (
+            "nas_port" in active_config.connection.model_fields_set or not has_custom_ws_port
+        ):
+            active_config.speaker.ws_port = active_config.connection.nas_port
+
     mcp_server = McpServer(
         active_config,
         confirmation_store=confirmations,
@@ -456,6 +498,7 @@ async def _serve_async(config: AppConfig, args: argparse.Namespace) -> None:
         on_wakewords_changed=on_wakewords_changed,
         on_reminders_config_changed=on_reminders_config_changed,
         on_capabilities_changed=on_capabilities_changed,
+        runtime_connection_mode=effective_mode,
         get_speaker_status=lambda: gateway.get_runtime_status() if gateway is not None else {
             "speaker_connected": False,
             "active_connections": 0,
@@ -466,10 +509,12 @@ async def _serve_async(config: AppConfig, args: argparse.Namespace) -> None:
         config_path=effective_config_path,
         include_local_tools=True,
     )
-    mcp_bind_host = getattr(args, "mcp_host", None) or read_env_secret("XSA_MCP_HOST") or "127.0.0.1"
+    default_mcp_host = "0.0.0.0" if (is_serve_cmd and effective_mode == "lan_nas") else "127.0.0.1"
+    mcp_bind_host = getattr(args, "mcp_host", None) or read_env_secret("XSA_MCP_HOST") or default_mcp_host
+    mcp_bind_port = getattr(args, "mcp_port", None) or active_config.tools.mcp_http_port
     mcp_runner, mcp_port = await mcp_server.start_http_server(
         host=mcp_bind_host,
-        port=active_config.tools.mcp_http_port,
+        port=mcp_bind_port,
         auth_token=mcp_token,
     )
     mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
@@ -787,16 +832,16 @@ async def _serve_async(config: AppConfig, args: argparse.Namespace) -> None:
             speaker_store=speaker_store,
             trace_store=trace_store,
         )
-        if args.relay:
+        if effective_mode == "wan_relay" and effective_relay_url:
             await run_with_relay(
-                config,
+                active_config,
                 on_query=handle_query,
-                relay_url=args.relay,
+                relay_url=effective_relay_url,
                 gateway=gateway,
                 on_stream_query=stream_query,
                 on_session_reset=reset_all,
-                token_env=args.relay_token_env,
-                also_serve_local=True,
+                token_env=effective_relay_token_env,
+                also_serve_local=bool(active_config.connection.relay_also_serve_local),
                 console_local_url=f"http://127.0.0.1:{mcp_port}",
             )
         else:
@@ -833,11 +878,21 @@ def main(argv: list[str] | None = None) -> int:
 
     serve_p = sub.add_parser("serve", help="Run the speaker WebSocket gateway")
     serve_p.add_argument("--config", default=argparse.SUPPRESS, help="Path to config.yaml")
+    serve_p.add_argument(
+        "--mode",
+        choices=["lan_pc", "lan_nas", "wan_relay"],
+        help="Override connection mode (`lan_pc`, `lan_nas`, or `wan_relay`)",
+    )
     serve_p.add_argument("--host", help="Override WebSocket listen host")
     serve_p.add_argument("--port", type=int, help="Override WebSocket listen port")
     serve_p.add_argument(
         "--mcp-host",
-        help="Bind address for HTTP Web Console / MCP server (default: 127.0.0.1; use 0.0.0.0 in Docker)",
+        help="Bind address for HTTP Web Console / MCP server (default: 127.0.0.1; 0.0.0.0 for lan_nas/Docker)",
+    )
+    serve_p.add_argument(
+        "--mcp-port",
+        type=int,
+        help="Override HTTP Web Console / MCP server port (default: tools.mcp_http_port)",
     )
     serve_p.add_argument(
         "--asr",
@@ -855,8 +910,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     serve_p.add_argument(
         "--relay-token-env",
-        default="XSA_RELAY_TOKEN",
-        help="Environment variable holding the relay Bearer token (default: XSA_RELAY_TOKEN)",
+        default=None,
+        help="Environment variable holding the relay Bearer token (default: connection.relay_token_env or XSA_RELAY_TOKEN)",
     )
     serve_p.add_argument(
         "--provider",

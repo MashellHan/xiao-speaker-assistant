@@ -414,6 +414,15 @@ def build_deploy_tunnel_config_command(
     )
 
 
+def build_clear_tunnel_config_command(
+    *,
+    remote_dir: str = DEFAULT_REMOTE_DIR,
+) -> str:
+    """Remove `/data/xiaoai-agent/tunnel.conf` when switching speaker from WAN relay to LAN direct."""
+    q_conf = shlex.quote(f"{remote_dir}/tunnel.conf")
+    return f"rm -f {q_conf}"
+
+
 def build_upload_tunnel_key_command(
     *,
     remote_dir: str = DEFAULT_REMOTE_DIR,
@@ -625,6 +634,9 @@ class SpeakerDeployer:
                 remote_dir=self.remote_dir,
             )
         )
+
+    def clear_tunnel_config(self) -> DeployResult:
+        return self.run_remote(build_clear_tunnel_config_command(remote_dir=self.remote_dir))
 
     def upload_client(self, local_binary: Path) -> DeployResult:
         binary_path = local_binary.expanduser()
