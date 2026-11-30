@@ -28,6 +28,10 @@ from xiao_speaker_assistant.config import (
     read_env_secret,
     resolve_binary,
 )
+from xiao_speaker_assistant.connection_modes import (
+    build_connection_setup_plan,
+    validate_connection_fields,
+)
 from xiao_speaker_assistant.tools.browser import (
     async_fetch_webpage_summary,
     extract_html_summary,
@@ -529,6 +533,7 @@ class McpServer:
         on_capabilities_changed: Callable[[], None] | None = None,
         on_debug_ask: Callable[[str], Awaitable[str]] | None = None,
         on_debug_tts: Callable[[str, str, str], Awaitable[bytes]] | None = None,
+        runtime_connection_mode: str | None = None,
         get_speaker_status: Callable[[], dict[str, Any]] | None = None,
         config_path: str | Path | None = None,
         speakers_path: str | Path | None = None,
@@ -567,6 +572,7 @@ class McpServer:
         self._on_capabilities_changed = on_capabilities_changed
         self._on_debug_ask = on_debug_ask
         self._on_debug_tts = on_debug_tts
+        self._runtime_connection_mode = runtime_connection_mode or self._config.connection.mode
         self._get_speaker_status = get_speaker_status
         self._config_path = config_path
         self._speakers_path = Path(speakers_path).expanduser() if speakers_path is not None else None
@@ -1812,6 +1818,10 @@ class McpServer:
             "tts_provider": cfg.speaker.tts_provider,
             "speaker_model": cfg.speaker.model,
             "speaker_status": speaker_status,
+            "connection": build_connection_setup_plan(
+                cfg,
+                runtime_mode=self._runtime_connection_mode,
+            ),
             "asr_provider": cfg.speech.asr_provider,
             "asr_model": cfg.speech.asr_model,
             "asr_language": cfg.speech.asr_language,
@@ -2557,6 +2567,90 @@ class McpServer:
         debug_ask_sem = asyncio.Semaphore(1)
         debug_tts_sem = asyncio.Semaphore(2)
 
+        async def handle_api_connection_get(request: web.Request) -> web.Response:
+            denied = _check_console_read_security(request)
+            if denied is not None:
+                return denied
+            return web.json_response(
+                build_connection_setup_plan(
+                    self._config,
+                    runtime_mode=self._runtime_connection_mode,
+                )
+            )
+
+        async def handle_api_connection_post(request: web.Request) -> web.Response:
+            denied = _check_console_write_security(request)
+            if denied is not None:
+                return denied
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "invalid_json", "message": "Invalid JSON body"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "invalid_json", "message": "Expected JSON object"}, status=400)
+
+            cur = self._config.connection
+            def _parse_int_field(key: str, default_val: int) -> int:
+                raw = body.get(key)
+                if raw is None or raw == "":
+                    return default_val
+                if isinstance(raw, bool):
+                    raise ValueError(f"{key} must be an integer.")
+                try:
+                    return int(raw)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{key} must be an integer.") from exc
+
+            try:
+                also_local_raw = body.get("relay_also_serve_local", cur.relay_also_serve_local)
+                if not isinstance(also_local_raw, bool):
+                    raise ValueError("relay_also_serve_local must be a boolean.")
+                validated = validate_connection_fields(
+                    mode=str(body.get("mode") or cur.mode),
+                    lan_host=str(body.get("lan_host") if "lan_host" in body else cur.lan_host),
+                    lan_port=_parse_int_field("lan_port", cur.lan_port),
+                    nas_host=str(body.get("nas_host") if "nas_host" in body else cur.nas_host),
+                    nas_port=_parse_int_field("nas_port", cur.nas_port),
+                    nas_console_port=_parse_int_field("nas_console_port", cur.nas_console_port),
+                    nas_data_dir=str(body.get("nas_data_dir") if "nas_data_dir" in body else cur.nas_data_dir),
+                    nas_models_dir=str(body.get("nas_models_dir") if "nas_models_dir" in body else cur.nas_models_dir),
+                    nas_network_mode=str(body.get("nas_network_mode") if "nas_network_mode" in body else cur.nas_network_mode),
+                    relay_url=str(body.get("relay_url") if "relay_url" in body else cur.relay_url),
+                    relay_token_env=str(body.get("relay_token_env") if "relay_token_env" in body else cur.relay_token_env),
+                    relay_also_serve_local=also_local_raw,
+                    speaker_host=str(body.get("speaker_host") if "speaker_host" in body else cur.speaker_host),
+                )
+            except ValueError as exc:
+                return web.json_response({"error": "invalid_connection", "message": str(exc)}, status=400)
+
+            persisted = False
+            if self._config_path is not None:
+                try:
+                    await asyncio.to_thread(
+                        persist_runtime_settings,
+                        self._config_path,
+                        connection_updates=validated,
+                    )
+                    persisted = True
+                except OSError as exc:
+                    return web.json_response(
+                        {"error": "persist_failed", "message": f"Failed saving config.yaml: {exc}"},
+                        status=500,
+                    )
+
+            for field_name, field_val in validated.items():
+                setattr(self._config.connection, field_name, field_val)
+            if validated["mode"] == "lan_pc":
+                self._config.speaker.ws_port = validated["lan_port"]
+            elif validated["mode"] == "lan_nas":
+                self._config.speaker.ws_port = validated["nas_port"]
+
+            plan = build_connection_setup_plan(
+                self._config,
+                runtime_mode=self._runtime_connection_mode,
+            )
+            return web.json_response({"status": "updated", "persisted": persisted, "connection": plan})
+
         async def handle_api_debug_ask(request: web.Request) -> web.Response:
             denied = _check_console_write_security(request)
             if denied is not None:
@@ -2702,6 +2796,8 @@ class McpServer:
         app.router.add_post("/api/memories", handle_api_memories_post)
         app.router.add_delete("/api/memories/{id}", handle_api_memories_delete)
         app.router.add_post("/api/settings", handle_api_settings_post)
+        app.router.add_get("/api/connection", handle_api_connection_get)
+        app.router.add_post("/api/connection", handle_api_connection_post)
         app.router.add_post("/api/capabilities", handle_api_capabilities_post)
         app.router.add_post("/api/debug/ask", handle_api_debug_ask)
         app.router.add_post("/api/debug/tts", handle_api_debug_tts)

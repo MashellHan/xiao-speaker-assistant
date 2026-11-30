@@ -2,6 +2,25 @@
 # Supports OpenAI-compatible APIs (OpenAI / DeepSeek / SiliconFlow / Ollama), Gemini API,
 # or local `opencode` / `codex` CLI.
 
+connection:
+  # Selectable transport mode (can also be switched inside Web Console):
+  #   lan_pc    - Home PC / Mac / Linux on the same LAN (lowest latency, 24kHz direct)
+  #   lan_nas   - Home NAS Docker container on the same LAN (24/7 low power, 24kHz direct)
+  #   wan_relay - Cross-network encrypted relay + Dropbear SSH tunnel (16kHz jitter buffer)
+  mode: lan_pc
+  lan_host: "" # Leave empty to auto-detect host LAN IP
+  lan_port: 4399
+  nas_host: "" # e.g. 192.168.1.20 or nas.local
+  nas_port: 4399
+  nas_console_port: 4397
+  nas_data_dir: ./data
+  nas_models_dir: ./models
+  nas_network_mode: bridge # bridge | host
+  relay_url: "" # e.g. wss://relay.example.com/xsa (required when mode=wan_relay)
+  relay_token_env: XSA_RELAY_TOKEN
+  relay_also_serve_local: true
+  speaker_host: "" # Optional OH2P LAN IP (e.g. 192.168.1.50) to generate one-click switch commands
+
 speaker:
   model: OH2P
   ws_host: 0.0.0.0

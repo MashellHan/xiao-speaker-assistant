@@ -13,17 +13,42 @@ fi
 
 WITH_MCP="false"
 HAS_RELAY="false"
+EXPLICIT_LAN_MODE="false"
 PASS_ARGS=()
+NEXT_IS_MODE="false"
 for arg in "$@"; do
+  if [ "$NEXT_IS_MODE" = "true" ]; then
+    NEXT_IS_MODE="false"
+    if [ "$arg" = "wan_relay" ]; then
+      HAS_RELAY="true"
+    else
+      EXPLICIT_LAN_MODE="true"
+    fi
+    PASS_ARGS+=("$arg")
+    continue
+  fi
   if [ "$arg" = "--with-mcp" ]; then
     WITH_MCP="true"
   else
-    if [ "$arg" = "--relay" ] || [[ "$arg" == --relay=* ]]; then
+    if [ "$arg" = "--mode" ]; then
+      NEXT_IS_MODE="true"
+    elif [ "$arg" = "--mode=wan_relay" ]; then
+      HAS_RELAY="true"
+    elif [ "$arg" = "--mode=lan_pc" ] || [ "$arg" = "--mode=lan_nas" ]; then
+      EXPLICIT_LAN_MODE="true"
+    elif [ "$arg" = "--relay" ] || [[ "$arg" == --relay=* ]]; then
       HAS_RELAY="true"
     fi
     PASS_ARGS+=("$arg")
   fi
 done
+
+# If no explicit --mode/--relay flag was passed, check config.yaml `connection.mode`.
+if [ "$HAS_RELAY" = "false" ] && [ "$EXPLICIT_LAN_MODE" = "false" ] && [ -f "config.yaml" ]; then
+  if grep -Eq '^[[:space:]]*mode:[[:space:]]*wan_relay([[:space:]]|#|$)' config.yaml; then
+    HAS_RELAY="true"
+  fi
+fi
 
 MCP_PID=""
 if [ "$WITH_MCP" = "true" ]; then

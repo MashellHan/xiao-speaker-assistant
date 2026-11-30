@@ -114,6 +114,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Upload local Dropbear-format private key to /data/xiaoai-agent/tunnel_id_dropbear.",
     )
     parser.add_argument(
+        "--clear-tunnel",
+        action="store_true",
+        help="Remove /data/xiaoai-agent/tunnel.conf when switching back to LAN PC / NAS direct mode.",
+    )
+    parser.add_argument(
         "--status",
         action="store_true",
         help="Check speaker processes (ps), /data free space, and /tmp/xiaoai-agent.log.",
@@ -170,6 +175,7 @@ def main(
             args.install_aec_alsa,
             args.tunnel_host is not None,
             args.tunnel_key is not None,
+            args.clear_tunnel,
             args.server_url is not None,
             args.restart,
             args.status,
@@ -211,6 +217,8 @@ def main(
         steps.append(("install-aec-alsa", deployer.install_aec_alsa))
     if args.tunnel_key is not None:
         steps.append(("upload-tunnel-key", lambda: deployer.upload_tunnel_key(args.tunnel_key)))
+    if args.clear_tunnel and args.tunnel_host is None:
+        steps.append(("clear-tunnel-config", deployer.clear_tunnel_config))
     if args.tunnel_host is not None:
         steps.append(
             (

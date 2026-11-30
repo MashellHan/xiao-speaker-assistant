@@ -62,6 +62,16 @@ uv run xsa serve --asr sense_voice
 
 打开浏览器访问 **`http://127.0.0.1:4397/`** 即可查看实时音箱在线状态、近 14 日延迟与用量趋势、最近 10 次对话 Trace 耗时拆解，并热更新模型、音色、唤醒词与能力开关。
 
+## 三种连接模式（同一控制台页面切换）
+
+在 Web 控制台 **`http://127.0.0.1:4397/` → 连接模式与部署配置** 或 `config.yaml` 的 `connection.mode` 中可自由切换：
+
+| 模式 (`connection.mode`) | 适用场景 | 链路与音频 | 一键切换音箱命令 |
+| --- | --- | --- | --- |
+| **`lan_pc`（推荐 · 局域网电脑直连）** | 家里常开 Mac / Windows / Linux 电脑与音箱同局域网 | `ws://<电脑IP>:4399` · 24kHz 高清直连，无中继跳数 | `python3 scripts/deploy_speaker_client.py --host <音箱IP> --clear-tunnel --server-url ws://<电脑IP>:4399 --restart --status` |
+| **`lan_nas`（局域网 NAS Docker）** | 群晖 / 飞牛 / 极空间 / 威联通 / Linux NAS 24×7 运行 | `ws://<NAS_IP>:4399` · 24kHz 局域网直连，控制台自动生成 `docker-compose.yml` | `python3 scripts/deploy_speaker_client.py --host <音箱IP> --clear-tunnel --server-url ws://<NAS_IP>:4399 --restart --status` |
+| **`wan_relay`（跨网中继模式）** | 主机在公司、音箱在家里等跨网环境 | `wss://<中继域名>/ws/speaker` + Dropbear SSH 隧道 · 16kHz 抗抖动 | `python3 scripts/deploy_speaker_client.py --host <音箱IP> --server-url wss://<中继域名>/ws/speaker --restart --status` |
+
 ### 4. OH2P 音箱安全刷机与跨网中继部署
 
 - **首次给 OH2P 开 SSH（安全双读校验）**：见 [`flash/README.md`](flash/README.md)。

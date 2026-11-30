@@ -15,6 +15,27 @@ from pydantic import BaseModel, Field
 _CONFIG_PERSIST_LOCK = threading.Lock()
 
 
+ConnectionMode = Literal["lan_pc", "lan_nas", "wan_relay"]
+
+
+class ConnectionConfig(BaseModel):
+    """Selectable speaker<->host transport mode: LAN PC direct, LAN NAS Docker, or WAN Relay."""
+
+    mode: ConnectionMode = "lan_pc"
+    lan_host: str = ""
+    lan_port: int = Field(default=4399, ge=1, le=65535)
+    nas_host: str = ""
+    nas_port: int = Field(default=4399, ge=1, le=65535)
+    nas_console_port: int = Field(default=4397, ge=1, le=65535)
+    nas_data_dir: str = "./data"
+    nas_models_dir: str = "./models"
+    nas_network_mode: Literal["bridge", "host"] = "bridge"
+    relay_url: str = ""
+    relay_token_env: str = "XSA_RELAY_TOKEN"
+    relay_also_serve_local: bool = True
+    speaker_host: str = ""
+
+
 class SpeakerConfig(BaseModel):
     model: str = "OH2P"
     ws_host: str = "0.0.0.0"
@@ -202,6 +223,7 @@ class ReminderConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
+    connection: ConnectionConfig = Field(default_factory=ConnectionConfig)
     speaker: SpeakerConfig = Field(default_factory=SpeakerConfig)
     speech: SpeechConfig = Field(default_factory=SpeechConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
@@ -237,6 +259,7 @@ def persist_runtime_settings(
     browser_enabled: bool | None = None,
     outlook_enabled: bool | None = None,
     require_host_voiceprint: bool | None = None,
+    connection_updates: dict[str, object] | None = None,
 ) -> Path:
     """Atomically update selected runtime fields in `config.yaml` while preserving other sections."""
     target = Path(config_path) if config_path else Path("config.yaml")
@@ -316,6 +339,16 @@ def persist_runtime_settings(
                 _ensure_dict(tools, "outlook")["enabled"] = bool(outlook_enabled)
             if require_host_voiceprint is not None:
                 tools["require_host_voiceprint_for_sensitive_tools"] = bool(require_host_voiceprint)
+
+        if connection_updates:
+            conn_section = _ensure_dict(data, "connection")
+            for k, v in connection_updates.items():
+                conn_section[k] = v
+            mode_val = conn_section.get("mode")
+            if mode_val == "lan_pc" and isinstance(conn_section.get("lan_port"), int):
+                _ensure_dict(data, "speaker")["ws_port"] = conn_section["lan_port"]
+            elif mode_val == "lan_nas" and isinstance(conn_section.get("nas_port"), int):
+                _ensure_dict(data, "speaker")["ws_port"] = conn_section["nas_port"]
 
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
