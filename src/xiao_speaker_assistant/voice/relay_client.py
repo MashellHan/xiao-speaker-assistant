@@ -341,8 +341,7 @@ class RelayConsoleClient:
             return False
         # Defense-in-depth on Mac side too: never forward `/mcp` over the remote console tunnel.
         return (
-            normalized == "/"
-            or normalized == "/health"
+            normalized in {"/", "/health", "/favicon.ico", "/favicon.svg"}
             or normalized.startswith("/api/")
             or normalized.startswith("/assets/")
         )

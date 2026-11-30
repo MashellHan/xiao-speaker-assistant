@@ -466,6 +466,61 @@ class SpeakerGateway:
             "pipeline_awake": bool(self._pipeline.awake) if self._pipeline is not None else False,
         }
 
+    async def switch_speaker_endpoint(
+        self,
+        server_url: str,
+        *,
+        clear_tunnel: bool = False,
+        remote_dir: str = "/data/xiaoai-agent",
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """Push a new `server.txt` (and optional tunnel removal + detached restart) directly over live WS.
+
+        Uses BusyBox `start-stop-daemon -S -b` to spawn the delayed restart in a detached session so
+        killing `boot.sh` / `open-xiaoai-client` never SIGHUPs the restart script or hangs `run_shell`.
+        """
+        import shlex
+        from xiao_speaker_assistant.voice.speaker_deployer import (
+            build_clear_tunnel_config_command,
+            build_restart_command,
+            build_update_server_url_command,
+        )
+
+        # Validate server_url strictly via speaker_deployer before building shell commands.
+        update_cmd = build_update_server_url_command(server_url, remote_dir=remote_dir)
+        restart_cmd = build_restart_command(remote_dir=remote_dir)
+        parts = [update_cmd]
+        if clear_tunnel:
+            parts.append(build_clear_tunnel_config_command(remote_dir=remote_dir))
+        # Daemonize the delayed restart via BusyBox start-stop-daemon (calls setsid & detaches stdio)
+        # so the RPC response flushes cleanly and killing `client` cannot terminate the restart script.
+        delayed_restart = f"sleep 1; {restart_cmd}"
+        parts.append(f"start-stop-daemon -S -b -x /bin/sh -- -c {shlex.quote(delayed_restart)}")
+        remote_script = " && ".join(parts)
+
+        status = self.get_runtime_status()
+        conns = list(self._connections)
+        if not conns or not status.get("speaker_connected"):
+            raise RuntimeError("当前没有在线的音箱连接（若经中继连接请确认音箱已通电联网），或改用局域网 SSH 切换。")
+        # Prefer a connection that has recently streamed audio when multiple exist.
+        target = max(
+            conns,
+            key=lambda c: self._sessions.get(c).last_audio_at if c in self._sessions else 0.0,
+        )
+        resp = await self.run_shell(target, remote_script, wait_response=True, timeout=timeout)
+        if resp is None:
+            raise asyncio.TimeoutError(f"音箱未在 {int(timeout)} 秒内确认配置写入")
+        resp_code = resp.get("code")
+        if resp_code is not None and resp_code != 0:
+            raise RuntimeError(f"音箱端写入配置返回错误码 ({resp_code})")
+        redacted_url = re.sub(r"token=[^&#]*", "token=REDACTED", server_url)
+        return {
+            "status": "switched",
+            "server_url": redacted_url,
+            "clear_tunnel": clear_tunnel,
+            "acked": True,
+        }
+
     async def proactive_speak(self, text: str) -> bool:
         """Speak an unsolicited proactive reminder/briefing on an idle connected speaker."""
         if not text.strip():

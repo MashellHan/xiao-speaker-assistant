@@ -825,12 +825,15 @@ async def _serve_async(config: AppConfig, args: argparse.Namespace) -> None:
                 await bridge_runner.cleanup()
             return
         gateway = SpeakerGateway(
-            config,
+            active_config,
             on_query=handle_query,
             on_stream_query=stream_query,
             on_session_reset=reset_all,
             speaker_store=speaker_store,
             trace_store=trace_store,
+        )
+        mcp_server.set_push_speaker_target_handler(
+            lambda url, clear_tunnel: gateway.switch_speaker_endpoint(url, clear_tunnel=clear_tunnel)
         )
         if effective_mode == "wan_relay" and effective_relay_url:
             await run_with_relay(
@@ -919,6 +922,51 @@ def main(argv: list[str] | None = None) -> int:
         help="Override default LLM provider",
     )
 
+    up_p = sub.add_parser(
+        "up",
+        help="One-step interactive launcher: auto-init config, download missing models, pick mode (PC/NAS/Relay), switch speaker, and start",
+    )
+    up_p.add_argument("--config", default=argparse.SUPPRESS, help="Path to config.yaml")
+    up_p.add_argument(
+        "--mode",
+        choices=["lan_pc", "lan_nas", "wan_relay"],
+        help="Directly select connection mode without prompting",
+    )
+    up_p.add_argument(
+        "--speaker-host",
+        help="Optional speaker LAN IP to push server.txt & restart automatically via SSH",
+    )
+    up_p.add_argument(
+        "--provider",
+        choices=["opencode", "codex", "codex_api", "openai_compatible", "gemini_api"],
+        help="Override default LLM provider",
+    )
+    up_p.add_argument(
+        "--asr",
+        choices=["sense_voice", "xiaoai_asr"],
+        help="Override speech recognition backend",
+    )
+    up_p.add_argument(
+        "--asr-model",
+        choices=["sense_voice", "paraformer", "doubao_flash", "openai_whisper"],
+        help="Select ASR engine when `--asr sense_voice` is active",
+    )
+    up_p.add_argument(
+        "--install-service",
+        action="store_true",
+        help="Install & start background auto-start service (macOS LaunchAgent / Linux systemd --user) automatically",
+    )
+    up_p.add_argument(
+        "--skip-models",
+        action="store_true",
+        help="Skip automatic local model check/download",
+    )
+    up_p.add_argument(
+        "--yes",
+        action="store_true",
+        help="Non-interactive mode using existing/default settings",
+    )
+
     bridge_p = sub.add_parser(
         "openai-bridge",
         help="Run local OpenAI-compatible HTTP bridge (/v1/chat/completions & /v1/audio/speech) for open-xiaoai-bridge",
@@ -940,6 +988,72 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if args.command == "init":
         return cmd_init(args.config, force=args.force)
+    if args.command == "up":
+        from xiao_speaker_assistant.launcher import (
+            ensure_config_and_models,
+            run_interactive_up_wizard,
+            speech_models_ready,
+        )
+
+        cfg_path = Path(args.config) if args.config else Path("config.yaml")
+        # Step 1: ensure config.yaml exists first (defer model download until after mode/asr overrides
+        # so `lan_nas` compose-only or `--asr xiaoai_asr` never downloads 515 MB unnecessarily).
+        cfg = ensure_config_and_models(cfg_path, skip_models=True)
+        if args.provider:
+            cfg.llm.default_provider = args.provider
+        if args.asr:
+            cfg.speech.asr_provider = args.asr
+        if args.asr_model:
+            cfg.speech.asr_model = args.asr_model
+        def _ensure_models_if_needed(active_cfg: AppConfig) -> None:
+            if not args.skip_models and not speech_models_ready(active_cfg):
+                models_dir = Path(active_cfg.speech.models_dir).expanduser()
+                print(f"→ 检测到本地唤醒/语音模型未就绪，自动下载到 {models_dir} ...")
+                download_models(models_dir, list(active_cfg.speech.local_keywords))
+
+        try:
+            res = run_interactive_up_wizard(
+                cfg,
+                cfg_path,
+                mode_override=args.mode,
+                speaker_host_override=args.speaker_host,
+                install_service_flag=bool(args.install_service),
+                non_interactive=bool(args.yes),
+                ensure_models_fn=_ensure_models_if_needed,
+            )
+        except (ValueError, EOFError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            print("\n已取消启动。")
+            return 130
+        if not res["should_serve"]:
+            return 0
+        cfg = res["config"]  # type: ignore[assignment]
+        _ensure_models_if_needed(cfg)
+        if res["mode"] in {"lan_pc", "lan_nas"}:
+            cfg.speaker.ws_host = "0.0.0.0"
+        if sys.platform == "darwin" and res["mode"] == "lan_pc":
+            print(
+                "→ 提示：macOS 如开启了防火墙拦截局域网直连，建议改用 `./scripts/start_mac_gateway.sh --mode lan_pc` "
+                "或运行 `uv run xsa up --mode lan_pc --install-service`（内置系统 python3 桥接 + 防休眠）。"
+            )
+        serve_args = argparse.Namespace(
+            command="serve",
+            config=str(cfg_path),
+            mode=res["mode"],
+            host=cfg.speaker.ws_host,
+            port=cfg.speaker.ws_port if res["mode"] in {"lan_pc", "lan_nas"} else None,
+            mcp_host="0.0.0.0" if res["mode"] == "lan_nas" else None,
+            mcp_port=cfg.connection.nas_console_port if res["mode"] == "lan_nas" else None,
+            asr=args.asr,
+            asr_model=args.asr_model,
+            relay=cfg.connection.relay_url if res["mode"] == "wan_relay" else None,
+            relay_token_env=cfg.connection.relay_token_env,
+            provider=args.provider,
+        )
+        asyncio.run(_serve_async(cfg, serve_args))
+        return 0
     config = load_config(args.config)
 
     if args.command == "doctor":

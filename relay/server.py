@@ -535,8 +535,7 @@ class RelayServer:
         if not normalized.startswith("/"):
             return False
         return (
-            normalized == "/"
-            or normalized == "/health"
+            normalized in {"/", "/health", "/favicon.ico", "/favicon.svg"}
             or normalized.startswith("/api/")
             or normalized.startswith("/assets/")
         )

@@ -4,6 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Xiao Speaker Assistant Nomi 控制台：对话历史、实时统计、模型与音色切换、工具能力与家庭声纹记忆管理。">
+  <meta name="theme-color" content="#1D5FD6">
+  <link rel="icon" type="image/svg+xml" href="__FAVICON_DATA_URI__">
+  <link rel="shortcut icon" href="/favicon.svg">
+  <link rel="apple-touch-icon" href="__FAVICON_DATA_URI__">
   <title>Nomi 控制台 · Xiao Speaker Assistant</title>
   <style>
 /* INLINE_CSS_PLACEHOLDER */
@@ -14,11 +18,7 @@
     <div class="app-header-inner">
       <div class="brand-cluster">
         <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3a3 3 0 0 0-3 3v5a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/>
-            <path d="M19 10v1a7 7 0 0 1-14 0v-1"/>
-            <line x1="12" y1="18" x2="12" y2="21"/>
-          </svg>
+          <img src="__FAVICON_DATA_URI__" alt="" width="32" height="32" style="display:block;border-radius:8px;">
         </div>
         <div class="brand-copy">
           <span class="brand-title" id="assistantTitle">Nomi 控制台</span>
@@ -312,7 +312,10 @@
 
                   <div class="form-footer">
                     <span class="card-meta" id="connDetectedIpHint">保存后原子写入 config.yaml</span>
-                    <button type="submit" class="btn btn--primary" id="saveConnectionBtn">保存连接模式</button>
+                    <div class="toolbar-row">
+                      <button type="button" class="btn" id="pushSpeakerTargetBtn" title="直接通过当前在线音箱连接推送新地址并重启，无需 SSH 密钥">一键推送到在线音箱</button>
+                      <button type="submit" class="btn btn--primary" id="saveConnectionBtn">保存连接模式</button>
+                    </div>
                   </div>
                 </form>
 

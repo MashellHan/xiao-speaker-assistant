@@ -36,12 +36,14 @@ def validate_server_url(server_url: str) -> str:
     cleaned = server_url.strip()
     if not cleaned:
         raise ValueError("Server URL must not be empty.")
-    if any(ch.isspace() for ch in cleaned):
-        raise ValueError(f"Server URL must not contain whitespace: {server_url!r}")
+    if len(cleaned) > 512:
+        raise ValueError("Server URL is too long (max 512 chars).")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"Server URL must not contain whitespace or control characters: {server_url!r}")
     parsed = urlparse(cleaned)
-    if parsed.scheme not in {"ws", "wss"} or not parsed.netloc:
+    if parsed.scheme not in {"ws", "wss"} or not parsed.netloc or not parsed.hostname:
         raise ValueError(
-            f"Server URL must be a valid ws:// or wss:// WebSocket URL, got: {server_url!r}"
+            f"Server URL must be a valid ws:// or wss:// WebSocket URL with a host, got: {server_url!r}"
         )
     return cleaned
 

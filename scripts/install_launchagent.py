@@ -34,6 +34,7 @@ def validate_env_file(env_file: Path) -> Path:
 def build_program_arguments(
     gateway_script: Path,
     *,
+    mode: str | None = None,
     asr: str | None = None,
     asr_model: str | None = None,
     relay: str | None = None,
@@ -46,6 +47,8 @@ def build_program_arguments(
     args.append(str(gateway_script))
     if with_mcp:
         args.append("--with-mcp")
+    if mode:
+        args.extend(["--mode", mode])
     if asr:
         args.extend(["--asr", asr])
     if asr_model:
@@ -58,6 +61,7 @@ def build_program_arguments(
 def build_launchagent_dict(
     *,
     repo_root: Path | None = None,
+    mode: str | None = None,
     asr: str | None = None,
     asr_model: str | None = None,
     relay: str | None = None,
@@ -70,6 +74,7 @@ def build_launchagent_dict(
     log_path = root / ".local" / "launchagent.log"
     program_args = build_program_arguments(
         gateway_script,
+        mode=mode,
         asr=asr,
         asr_model=asr_model,
         relay=relay,
@@ -96,6 +101,7 @@ def build_launchagent_dict(
 def render_launchagent_plist(
     *,
     repo_root: Path | None = None,
+    mode: str | None = None,
     asr: str | None = None,
     asr_model: str | None = None,
     relay: str | None = None,
@@ -105,6 +111,7 @@ def render_launchagent_plist(
 ) -> bytes:
     payload = build_launchagent_dict(
         repo_root=repo_root,
+        mode=mode,
         asr=asr,
         asr_model=asr_model,
         relay=relay,
@@ -165,6 +172,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--force",
         action="store_true",
         help="Allow overwriting an existing plist when using --install.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["lan_pc", "lan_nas", "wan_relay"],
+        help="Connection mode passed to start_mac_gateway.sh.",
     )
     parser.add_argument(
         "--asr",
@@ -235,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = (args.repo_root or default_repo_root()).resolve()
     plist_bytes = render_launchagent_plist(
         repo_root=repo_root,
+        mode=args.mode,
         asr=args.asr,
         asr_model=args.asr_model,
         relay=args.relay,

@@ -382,6 +382,7 @@
     const spkBadge = $("speakerConnBadge");
     const spkText = $("speakerConnText");
     const spkSt = data.speaker_status || {};
+    state.speakerConnected = spkSt.speaker_connected === true;
     if (spkSt.speaker_connected === true) {
       spkBadge.hidden = false;
       spkBadge.className = "badge badge--success";
@@ -988,6 +989,19 @@
     if (notice) {
       notice.hidden = !(connFormDirty || selectedConnMode !== savedConnMode);
     }
+    const pushBtn = $("pushSpeakerTargetBtn");
+    if (pushBtn) {
+      if (selectedConnMode === "wan_relay") {
+        pushBtn.disabled = true;
+        pushBtn.title = "切换到跨网中继模式需配置音箱隧道与 Token，请使用下方 SSH 命令";
+      } else if (!state.speakerConnected) {
+        pushBtn.disabled = true;
+        pushBtn.title = "当前没有在线音箱，请等待音箱上线或使用下方 SSH 命令";
+      } else {
+        pushBtn.disabled = false;
+        pushBtn.title = "直接通过当前在线音箱连接推送新地址并重启，无需 SSH 密钥";
+      }
+    }
   }
 
   function applyConnModeUI(mode) {
@@ -1155,6 +1169,51 @@
       showToast(`保存连接模式失败：${err.message}`, true);
     } finally {
       btn.disabled = false;
+    }
+  });
+
+  $("pushSpeakerTargetBtn").addEventListener("click", async () => {
+    const targetUrl = ($("connSpeakerUrlOut")?.textContent || "").trim();
+    if (!targetUrl || targetUrl.includes("<") || targetUrl.includes(">")) {
+      showToast("请先填写目标电脑/NAS IP 或中继域名并点击「保存连接模式」", true);
+      return;
+    }
+    if (connFormDirty || selectedConnMode !== savedConnMode) {
+      showToast("你有未保存的模式修改，请先点击「保存连接模式」再推送给音箱", true);
+      return;
+    }
+    if (savedConnMode === "wan_relay") {
+      showToast("切换到跨网中继模式需配置音箱 Token/隧道，请使用下方 SSH 命令", true);
+      return;
+    }
+    if (!state.speakerConnected) {
+      showToast("当前没有在线的音箱连接，请先等待音箱上线或使用下方 SSH 命令", true);
+      return;
+    }
+    const clearTunnel = savedConnMode === "lan_pc" || savedConnMode === "lan_nas";
+    const ok = window.confirm(
+      `确认直接把在线音箱切换到：\n${targetUrl}\n${clearTunnel ? "（将关闭旧中继隧道并重启音箱客户端）" : "（将重启音箱客户端）"}`
+    );
+    if (!ok) return;
+    const btn = $("pushSpeakerTargetBtn");
+    btn.disabled = true;
+    btn.textContent = "推送中…";
+    try {
+      const res = await apiFetch("/api/connection/push-speaker", {
+        method: "POST",
+        body: JSON.stringify({ server_url: targetUrl, clear_tunnel: clearTunnel }),
+      });
+      if (!res.acked) {
+        showToast("音箱未返回确认，请检查音箱网络状态后重试", true);
+        return;
+      }
+      showToast(`已推送到音箱并重启：${res.server_url}`);
+      setTimeout(() => loadAll().catch(() => {}), 3000);
+    } catch (err) {
+      showToast(`推送失败：${err.message}`, true);
+    } finally {
+      btn.textContent = "一键推送到在线音箱";
+      syncConnDraftNotice();
     }
   });
 

@@ -63,7 +63,12 @@ from xiao_speaker_assistant.voice.voice_catalog import (
     normalize_edge_rate,
     resolve_edge_voice,
 )
-from xiao_speaker_assistant.web import load_console_css, load_console_html, load_console_js
+from xiao_speaker_assistant.web import (
+    load_console_css,
+    load_console_html,
+    load_console_js,
+    load_favicon_svg,
+)
 from xiao_speaker_assistant.web.auth import CONSOLE_COOKIE_NAME, ConsoleAuthGuard
 
 logger = logging.getLogger(__name__)
@@ -533,6 +538,7 @@ class McpServer:
         on_capabilities_changed: Callable[[], None] | None = None,
         on_debug_ask: Callable[[str], Awaitable[str]] | None = None,
         on_debug_tts: Callable[[str, str, str], Awaitable[bytes]] | None = None,
+        on_push_speaker_target: Callable[[str, bool], Awaitable[dict[str, Any]]] | None = None,
         runtime_connection_mode: str | None = None,
         get_speaker_status: Callable[[], dict[str, Any]] | None = None,
         config_path: str | Path | None = None,
@@ -572,6 +578,7 @@ class McpServer:
         self._on_capabilities_changed = on_capabilities_changed
         self._on_debug_ask = on_debug_ask
         self._on_debug_tts = on_debug_tts
+        self._on_push_speaker_target = on_push_speaker_target
         self._runtime_connection_mode = runtime_connection_mode or self._config.connection.mode
         self._get_speaker_status = get_speaker_status
         self._config_path = config_path
@@ -589,6 +596,13 @@ class McpServer:
     def set_debug_ask_handler(self, handler: Callable[[str], Awaitable[str]] | None) -> None:
         """Attach or replace the `/api/debug/ask` handler once the LLM router is initialized."""
         self._on_debug_ask = handler
+
+    def set_push_speaker_target_handler(
+        self,
+        handler: Callable[[str, bool], Awaitable[dict[str, Any]]] | None,
+    ) -> None:
+        """Attach live WS speaker endpoint switch handler once SpeakerGateway is created."""
+        self._on_push_speaker_target = handler
 
     def begin_voice_turn(self, speaker: SpeakerMatch | None) -> str:
         """Register an in-flight spoken/query turn and return a token for `end_voice_turn`."""
@@ -2061,6 +2075,14 @@ class McpServer:
                 headers={"Cache-Control": "no-store"},
             )
 
+        async def handle_favicon(_request: web.Request) -> web.Response:
+            return web.Response(
+                text=load_favicon_svg(),
+                content_type="image/svg+xml",
+                charset="utf-8",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+
         async def handle_api_auth_status(request: web.Request) -> web.Response:
             is_local = guard.is_direct_local_request(request)
             authed = guard.has_valid_console_auth(request)
@@ -2663,6 +2685,100 @@ class McpServer:
             )
             return web.json_response({"status": "updated", "persisted": persisted, "connection": plan})
 
+        push_speaker_sem = asyncio.Semaphore(1)
+
+        async def handle_api_connection_push_speaker(request: web.Request) -> web.Response:
+            from xiao_speaker_assistant.connection_modes import derive_speaker_server_url
+            from xiao_speaker_assistant.voice.speaker_deployer import validate_server_url
+
+            denied = _check_console_write_security(request)
+            if denied is not None:
+                return denied
+            if self._on_push_speaker_target is None:
+                return web.json_response(
+                    {"error": "speaker_push_unavailable", "message": "当前模式不支持在线推送音箱地址"},
+                    status=503,
+                )
+            try:
+                body = await request.json()
+            except Exception:
+                body = {}
+            if not isinstance(body, dict):
+                return web.json_response({"error": "invalid_json", "message": "Expected JSON object"}, status=400)
+
+            raw_url = body.get("server_url")
+            if raw_url is None or str(raw_url).strip() == "":
+                if self._config.connection.mode == "wan_relay":
+                    return web.json_response(
+                        {
+                            "error": "relay_requires_ssh",
+                            "message": "切换到跨网中继模式需要配置音箱密钥与 SSH 隧道，请使用下方 SSH 命令完成部署。",
+                        },
+                        status=400,
+                    )
+                target_url = derive_speaker_server_url(self._config.connection)
+            else:
+                if not isinstance(raw_url, str):
+                    return web.json_response(
+                        {"error": "invalid_server_url", "message": "server_url must be a string."},
+                        status=400,
+                    )
+                target_url = raw_url.strip()
+
+            if "<" in target_url or ">" in target_url:
+                return web.json_response(
+                    {"error": "invalid_server_url", "message": "请先填写实际的主机/NAS 局域网 IP 并保存"},
+                    status=400,
+                )
+            try:
+                validated_url = validate_server_url(target_url)
+            except ValueError as exc:
+                return web.json_response(
+                    {"error": "invalid_server_url", "message": str(exc)},
+                    status=400,
+                )
+
+            clear_tunnel_raw = body.get("clear_tunnel")
+            if clear_tunnel_raw is None:
+                clear_tunnel = self._config.connection.mode in {"lan_pc", "lan_nas"}
+            elif isinstance(clear_tunnel_raw, bool):
+                clear_tunnel = clear_tunnel_raw
+            else:
+                return web.json_response(
+                    {"error": "invalid_arguments", "message": "clear_tunnel must be a boolean."},
+                    status=400,
+                )
+
+            if push_speaker_sem.locked():
+                return web.json_response(
+                    {"error": "busy", "message": "正在向音箱推送配置，请勿重复点击"},
+                    status=429,
+                )
+
+            async with push_speaker_sem:
+                try:
+                    res = await asyncio.wait_for(
+                        self._on_push_speaker_target(validated_url, clear_tunnel),
+                        timeout=15.0,
+                    )
+                except asyncio.TimeoutError:
+                    return web.json_response(
+                        {"error": "timeout", "message": "推送到音箱超时，请确认音箱在线后重试"},
+                        status=504,
+                    )
+                except RuntimeError as exc:
+                    return web.json_response(
+                        {"error": "speaker_offline", "message": str(exc)},
+                        status=503,
+                    )
+                except Exception:
+                    logger.exception("Failed pushing new target URL to speaker")
+                    return web.json_response(
+                        {"error": "push_failed", "message": "推送音箱配置失败，请检查后端日志"},
+                        status=500,
+                    )
+            return web.json_response(res)
+
         async def handle_api_debug_ask(request: web.Request) -> web.Response:
             denied = _check_console_write_security(request)
             if denied is not None:
@@ -2794,6 +2910,9 @@ class McpServer:
         app.router.add_get("/health", handle_health)
 
         app.router.add_get("/", handle_console_index)
+        app.router.add_get("/favicon.svg", handle_favicon)
+        app.router.add_get("/favicon.ico", handle_favicon)
+        app.router.add_get("/assets/favicon.svg", handle_favicon)
         app.router.add_get("/assets/console.css", handle_console_css)
         app.router.add_get("/assets/console.js", handle_console_js)
         app.router.add_get("/api/auth/status", handle_api_auth_status)
@@ -2810,6 +2929,7 @@ class McpServer:
         app.router.add_post("/api/settings", handle_api_settings_post)
         app.router.add_get("/api/connection", handle_api_connection_get)
         app.router.add_post("/api/connection", handle_api_connection_post)
+        app.router.add_post("/api/connection/push-speaker", handle_api_connection_push_speaker)
         app.router.add_post("/api/capabilities", handle_api_capabilities_post)
         app.router.add_post("/api/debug/ask", handle_api_debug_ask)
         app.router.add_post("/api/debug/tts", handle_api_debug_tts)
