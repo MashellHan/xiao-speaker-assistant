@@ -7,9 +7,9 @@ data-URI favicon so remote console tunnels and older relays show the icon with z
 
 from __future__ import annotations
 
+import base64
 from functools import lru_cache
 from pathlib import Path
-from urllib.parse import quote
 
 _WEB_DIR = Path(__file__).resolve().parent
 _CSS_PLACEHOLDER = "/* INLINE_CSS_PLACEHOLDER */"
@@ -34,8 +34,8 @@ def load_favicon_svg() -> str:
 
 @lru_cache(maxsize=1)
 def load_favicon_data_uri() -> str:
-    svg = " ".join(load_favicon_svg().split())
-    return "data:image/svg+xml," + quote(svg, safe="!#$&'()*+,/:;=?@[]")
+    b64 = base64.b64encode(load_favicon_svg().encode("utf-8")).decode("ascii")
+    return f"data:image/svg+xml;base64,{b64}"
 
 
 @lru_cache(maxsize=1)

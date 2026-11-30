@@ -219,8 +219,20 @@ def test_web_console_endpoints_settings_memories_and_mcp_auth(tmp_path: Path, mo
                 assert "tabular-nums" in idx.text
                 assert "prefers-reduced-motion" in idx.text
                 assert "__FAVICON_DATA_URI__" not in idx.text
-                assert 'rel="icon" type="image/svg+xml" href="data:image/svg+xml' in idx.text
-                assert '<img src="data:image/svg+xml' in idx.text
+                assert 'rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,' in idx.text
+                assert '<img src="data:image/svg+xml;base64,' in idx.text
+                # Ensure base64 data URI has no unescaped '#' fragment and decodes to valid SVG XML
+                import base64 as _b64
+                import re as _re
+                import xml.etree.ElementTree as _ET
+
+                m_fav = _re.search(r'rel="icon" type="image/svg\+xml" href="(data:image/svg\+xml;base64,[^"]+)"', idx.text)
+                assert m_fav is not None
+                fav_uri = m_fav.group(1)
+                assert "#" not in fav_uri
+                decoded_svg = _b64.b64decode(fav_uri.split(",", 1)[1]).decode("utf-8")
+                root_el = _ET.fromstring(decoded_svg)
+                assert root_el.tag.endswith("svg")
 
                 # 1b. Favicon routes return SVG icon directly and are allowlisted on relay console proxy
                 for fav_path in ("/favicon.svg", "/favicon.ico", "/assets/favicon.svg"):
