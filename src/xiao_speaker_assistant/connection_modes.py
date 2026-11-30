@@ -43,8 +43,12 @@ CONNECTION_MODE_META: dict[str, dict[str, Any]] = {
     },
 }
 
-_HOST_SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$")
+_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_SAFE_DOCKER_PATH_RE = re.compile(r"^(?:\./|/|~/)[A-Za-z0-9._/@+-]*(?:/[A-Za-z0-9._@+-]+)*$|^[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)*$")
 
 
 def detect_lan_ip() -> str:
@@ -66,8 +70,17 @@ def validate_host_or_ip(value: str, *, field_name: str = "host") -> str:
     cleaned = value.strip()
     if not cleaned:
         return ""
-    if any(ch.isspace() for ch in cleaned) or not _HOST_SAFE_RE.match(cleaned):
+    if any(ch.isspace() for ch in cleaned):
         raise ValueError(f"Invalid {field_name}: {value!r}")
+    # Support bare IPv4, bare IPv6 (`::1`, `fd00::1`), or bracketed IPv6 (`[fd00::1]`).
+    unbracketed = cleaned[1:-1] if (cleaned.startswith("[") and cleaned.endswith("]")) else cleaned
+    try:
+        ip_obj = ipaddress.ip_address(unbracketed)
+        return str(ip_obj)
+    except ValueError:
+        pass
+    if ":" in cleaned or len(cleaned) > 253 or not _HOSTNAME_RE.match(cleaned):
+        raise ValueError(f"Invalid {field_name}: must be a valid IPv4/IPv6 address or hostname without port.")
     return cleaned
 
 
@@ -80,6 +93,10 @@ def validate_relay_url(value: str) -> str:
     parts = urlsplit(cleaned)
     if parts.scheme not in {"ws", "wss"} or not parts.netloc:
         raise ValueError("Relay URL must start with ws:// or wss:// and include a host.")
+    if parts.username or parts.password or "@" in parts.netloc:
+        raise ValueError("Relay URL must not embed credentials; use the relay token environment variable instead.")
+    if parts.query or parts.fragment:
+        raise ValueError("Relay URL must not include query parameters or fragments; keep tokens in env vars.")
     return cleaned
 
 
@@ -87,6 +104,25 @@ def validate_port(port: int, *, field_name: str = "port") -> int:
     if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
         raise ValueError(f"Invalid {field_name}: must be an integer between 1 and 65535.")
     return port
+
+
+def validate_docker_volume_source(path_val: str, *, field_name: str) -> str:
+    cleaned = path_val.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be empty.")
+    if len(cleaned) > 200:
+        raise ValueError(f"{field_name} is too long (max 200 chars).")
+    if any(ch in cleaned for ch in (":", "$", "`", "\n", "\r", "\x00", "\\", "\"", "'")) or any(
+        ch.isspace() for ch in cleaned
+    ):
+        raise ValueError(
+            f"Invalid {field_name}: must be a clean POSIX path without ':', '$', quotes, or whitespace."
+        )
+    if ".." in cleaned.split("/"):
+        raise ValueError(f"Invalid {field_name}: parent traversal '..' is not allowed.")
+    if not _SAFE_DOCKER_PATH_RE.match(cleaned):
+        raise ValueError(f"Invalid {field_name}: {path_val!r}")
+    return cleaned
 
 
 def validate_connection_fields(
@@ -126,11 +162,8 @@ def validate_connection_fields(
     if clean_net_mode not in {"bridge", "host"}:
         raise ValueError("nas_network_mode must be 'bridge' or 'host'.")
 
-    clean_data_dir = nas_data_dir.strip() or "./data"
-    clean_models_dir = nas_models_dir.strip() or "./models"
-    for label, path_val in (("nas_data_dir", clean_data_dir), ("nas_models_dir", clean_models_dir)):
-        if any(ch in path_val for ch in ("\n", "\r", "\x00")) or len(path_val) > 200:
-            raise ValueError(f"Invalid {label}: {path_val!r}")
+    clean_data_dir = validate_docker_volume_source(nas_data_dir or "./data", field_name="nas_data_dir")
+    clean_models_dir = validate_docker_volume_source(nas_models_dir or "./models", field_name="nas_models_dir")
 
     if norm_mode == "wan_relay" and not clean_relay_url:
         raise ValueError("Relay URL (wss://...) is required when mode is wan_relay.")
@@ -162,6 +195,14 @@ def _format_ws_host_for_url(host: str) -> str:
     return host
 
 
+def _strip_relay_secrets(raw_url: str) -> str:
+    parts = urlsplit(raw_url.strip())
+    if parts.scheme not in {"ws", "wss"} or not parts.netloc:
+        return ""
+    host_part = parts.netloc.rsplit("@", 1)[-1]
+    return f"{parts.scheme}://{host_part}{parts.path}"
+
+
 def derive_speaker_server_url(conn: ConnectionConfig, *, detected_lan_ip: str = "") -> str:
     """Compute the WebSocket URL that the OH2P speaker `/data/xiaoai-agent/server.txt` should point to."""
     if conn.mode == "lan_pc":
@@ -171,10 +212,10 @@ def derive_speaker_server_url(conn: ConnectionConfig, *, detected_lan_ip: str = 
         host = conn.nas_host.strip() or "<NAS局域网IP>"
         return f"ws://{_format_ws_host_for_url(host)}:{conn.nas_port}"
     # wan_relay
-    raw = conn.relay_url.strip()
-    if not raw:
+    safe_raw = _strip_relay_secrets(conn.relay_url)
+    if not safe_raw:
         return "wss://<你的中继域名>/ws/speaker"
-    parts = urlsplit(raw)
+    parts = urlsplit(safe_raw)
     path = parts.path.rstrip("/")
     if path.endswith("/ws/host"):
         path = path[: -len("/ws/host")] + "/ws/speaker"
@@ -196,6 +237,25 @@ def render_nas_docker_compose(config: AppConfig) -> str:
     models_dir = conn.nas_models_dir.strip() or "./models"
     use_host_net = conn.nas_network_mode == "host"
 
+    cmd = [
+        "--config",
+        "/data/config.yaml",
+        "serve",
+        "--mode",
+        "lan_nas",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        str(ws_port),
+        "--mcp-host",
+        "0.0.0.0",
+        "--mcp-port",
+        str(console_port if use_host_net else config.tools.mcp_http_port),
+        "--asr",
+        config.speech.asr_provider,
+        "--asr-model",
+        config.speech.asr_model,
+    ]
     service: dict[str, Any] = {
         "build": ".",
         "image": "xiao-speaker-assistant:latest",
@@ -203,7 +263,7 @@ def render_nas_docker_compose(config: AppConfig) -> str:
         "restart": "unless-stopped",
         "environment": [
             "HOME=/data",
-            "TZ=Asia/Shanghai",
+            "TZ=${TZ:-Asia/Shanghai}",
             "OPENAI_API_KEY=${OPENAI_API_KEY:-}",
             "GEMINI_API_KEY=${GEMINI_API_KEY:-}",
             "TAVILY_API_KEY=${TAVILY_API_KEY:-}",
@@ -211,29 +271,15 @@ def render_nas_docker_compose(config: AppConfig) -> str:
             "DOUBAO_ASR_APP_KEY=${DOUBAO_ASR_APP_KEY:-}",
             "DOUBAO_ASR_ACCESS_KEY=${DOUBAO_ASR_ACCESS_KEY:-}",
             "XSA_SPEAKER_TOKEN=${XSA_SPEAKER_TOKEN:-}",
+            "XSA_RELAY_TOKEN=${XSA_RELAY_TOKEN:-}",
+            "XSA_RELAY_HOST_TOKEN=${XSA_RELAY_HOST_TOKEN:-}",
             "XSA_CONSOLE_PASSWORD=${XSA_CONSOLE_PASSWORD:-}",
         ],
         "volumes": [
             f"{data_dir}:/data",
             f"{models_dir}:/app/models",
         ],
-        "command": [
-            "--config",
-            "/data/config.yaml",
-            "serve",
-            "--mode",
-            "lan_nas",
-            "--host",
-            "0.0.0.0",
-            "--port",
-            str(ws_port),
-            "--mcp-host",
-            "0.0.0.0",
-            "--asr",
-            config.speech.asr_provider,
-            "--asr-model",
-            config.speech.asr_model,
-        ],
+        "command": cmd,
     }
     if use_host_net:
         service["network_mode"] = "host"
@@ -256,6 +302,7 @@ def build_connection_setup_plan(
     lan_ip = detected_lan_ip if detected_lan_ip is not None else detect_lan_ip()
     speaker_url = derive_speaker_server_url(conn, detected_lan_ip=lan_ip)
     speaker_host = conn.speaker_host.strip() or "<音箱局域网IP>"
+    safe_relay_url = _strip_relay_secrets(conn.relay_url)
 
     if conn.mode == "lan_pc":
         host_start_cmd = (
@@ -280,7 +327,7 @@ def build_connection_setup_plan(
         )
         mac_gateway_cmd = (
             f"xsa --config /data/config.yaml serve --mode lan_nas "
-            f"--host 0.0.0.0 --port {conn.nas_port} --mcp-host 0.0.0.0"
+            f"--host 0.0.0.0 --port {conn.nas_port} --mcp-host 0.0.0.0 --mcp-port {conn.nas_console_port}"
         )
         speaker_deploy_cmd = (
             f"python3 scripts/deploy_speaker_client.py --host {shlex.quote(speaker_host)} "
@@ -288,7 +335,7 @@ def build_connection_setup_plan(
         )
         console_url = f"http://{_format_ws_host_for_url(nas_ip_display)}:{conn.nas_console_port}/"
     else:
-        relay_display = conn.relay_url.strip() or "wss://<你的中继域名>"
+        relay_display = safe_relay_url or "wss://<你的中继域名>"
         host_start_cmd = (
             f"uv run --no-sync xsa serve --mode wan_relay "
             f"--relay {shlex.quote(relay_display)} "
@@ -299,6 +346,7 @@ def build_connection_setup_plan(
             f"./scripts/start_mac_gateway.sh --mode wan_relay "
             f"--relay {shlex.quote(relay_display)} --asr {config.speech.asr_provider}"
         )
+        # Note: stock OH2P client connects over Dropbear SSH tunnel (`--tunnel-host`) or with `?token=<SPEAKER_TOKEN>`.
         speaker_deploy_cmd = (
             f"python3 scripts/deploy_speaker_client.py --host {shlex.quote(speaker_host)} "
             f"--server-url {shlex.quote(speaker_url)} --restart --status"
@@ -322,7 +370,7 @@ def build_connection_setup_plan(
             "nas_data_dir": conn.nas_data_dir,
             "nas_models_dir": conn.nas_models_dir,
             "nas_network_mode": conn.nas_network_mode,
-            "relay_url": conn.relay_url,
+            "relay_url": safe_relay_url,
             "relay_token_env": conn.relay_token_env,
             "relay_also_serve_local": bool(conn.relay_also_serve_local),
             "speaker_host": conn.speaker_host,

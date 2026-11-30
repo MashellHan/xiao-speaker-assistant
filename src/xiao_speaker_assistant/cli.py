@@ -449,30 +449,38 @@ async def _serve_async(config: AppConfig, args: argparse.Namespace) -> None:
 
     cli_mode = getattr(args, "mode", None)
     cli_relay = getattr(args, "relay", None)
-    if cli_mode:
-        active_config.connection.mode = cli_mode
-    elif cli_relay:
-        active_config.connection.mode = "wan_relay"
-    if cli_relay:
-        active_config.connection.relay_url = cli_relay
+    is_serve_cmd = getattr(args, "command", None) == "serve"
+    if is_serve_cmd:
+        if cli_mode:
+            active_config.connection.mode = cli_mode
+        elif cli_relay:
+            active_config.connection.mode = "wan_relay"
+        if cli_relay:
+            active_config.connection.relay_url = cli_relay
     effective_mode = active_config.connection.mode
     effective_relay_url = cli_relay or (
-        active_config.connection.relay_url.strip() if effective_mode == "wan_relay" else ""
+        active_config.connection.relay_url.strip() if (is_serve_cmd and effective_mode == "wan_relay") else ""
     )
     effective_relay_token_env = (
         getattr(args, "relay_token_env", None)
         or active_config.connection.relay_token_env
         or "XSA_RELAY_TOKEN"
     )
-    if effective_mode == "wan_relay" and not effective_relay_url:
+    if is_serve_cmd and effective_mode == "wan_relay" and not effective_relay_url:
         raise ValueError(
             "Connection mode is 'wan_relay' but no relay URL was configured. "
             "Set `connection.relay_url` in config.yaml or pass `--relay wss://...`."
         )
-    if not getattr(args, "port", None):
-        if effective_mode == "lan_pc":
+    # Preserve legacy `speaker.ws_port` overrides when `connection.lan_port`/`nas_port` wasn't explicitly set.
+    if is_serve_cmd and not getattr(args, "port", None):
+        has_custom_ws_port = "ws_port" in active_config.speaker.model_fields_set
+        if effective_mode == "lan_pc" and (
+            "lan_port" in active_config.connection.model_fields_set or not has_custom_ws_port
+        ):
             active_config.speaker.ws_port = active_config.connection.lan_port
-        elif effective_mode == "lan_nas":
+        elif effective_mode == "lan_nas" and (
+            "nas_port" in active_config.connection.model_fields_set or not has_custom_ws_port
+        ):
             active_config.speaker.ws_port = active_config.connection.nas_port
 
     mcp_server = McpServer(
@@ -501,11 +509,12 @@ async def _serve_async(config: AppConfig, args: argparse.Namespace) -> None:
         config_path=effective_config_path,
         include_local_tools=True,
     )
-    default_mcp_host = "0.0.0.0" if effective_mode == "lan_nas" else "127.0.0.1"
+    default_mcp_host = "0.0.0.0" if (is_serve_cmd and effective_mode == "lan_nas") else "127.0.0.1"
     mcp_bind_host = getattr(args, "mcp_host", None) or read_env_secret("XSA_MCP_HOST") or default_mcp_host
+    mcp_bind_port = getattr(args, "mcp_port", None) or active_config.tools.mcp_http_port
     mcp_runner, mcp_port = await mcp_server.start_http_server(
         host=mcp_bind_host,
-        port=active_config.tools.mcp_http_port,
+        port=mcp_bind_port,
         auth_token=mcp_token,
     )
     mcp_url = f"http://127.0.0.1:{mcp_port}/mcp"
@@ -879,6 +888,11 @@ def main(argv: list[str] | None = None) -> int:
     serve_p.add_argument(
         "--mcp-host",
         help="Bind address for HTTP Web Console / MCP server (default: 127.0.0.1; 0.0.0.0 for lan_nas/Docker)",
+    )
+    serve_p.add_argument(
+        "--mcp-port",
+        type=int,
+        help="Override HTTP Web Console / MCP server port (default: tools.mcp_http_port)",
     )
     serve_p.add_argument(
         "--asr",

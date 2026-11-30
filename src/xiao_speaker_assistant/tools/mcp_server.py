@@ -2601,24 +2601,35 @@ class McpServer:
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f"{key} must be an integer.") from exc
 
+            def _parse_str_field(key: str, default_val: str) -> str:
+                if key not in body:
+                    return default_val
+                raw = body[key]
+                if raw is None:
+                    return ""
+                if not isinstance(raw, str):
+                    raise ValueError(f"{key} must be a string.")
+                return raw
+
             try:
                 also_local_raw = body.get("relay_also_serve_local", cur.relay_also_serve_local)
                 if not isinstance(also_local_raw, bool):
                     raise ValueError("relay_also_serve_local must be a boolean.")
+                mode_raw = _parse_str_field("mode", cur.mode) or cur.mode
                 validated = validate_connection_fields(
-                    mode=str(body.get("mode") or cur.mode),
-                    lan_host=str(body.get("lan_host") if "lan_host" in body else cur.lan_host),
+                    mode=mode_raw,
+                    lan_host=_parse_str_field("lan_host", cur.lan_host),
                     lan_port=_parse_int_field("lan_port", cur.lan_port),
-                    nas_host=str(body.get("nas_host") if "nas_host" in body else cur.nas_host),
+                    nas_host=_parse_str_field("nas_host", cur.nas_host),
                     nas_port=_parse_int_field("nas_port", cur.nas_port),
                     nas_console_port=_parse_int_field("nas_console_port", cur.nas_console_port),
-                    nas_data_dir=str(body.get("nas_data_dir") if "nas_data_dir" in body else cur.nas_data_dir),
-                    nas_models_dir=str(body.get("nas_models_dir") if "nas_models_dir" in body else cur.nas_models_dir),
-                    nas_network_mode=str(body.get("nas_network_mode") if "nas_network_mode" in body else cur.nas_network_mode),
-                    relay_url=str(body.get("relay_url") if "relay_url" in body else cur.relay_url),
-                    relay_token_env=str(body.get("relay_token_env") if "relay_token_env" in body else cur.relay_token_env),
+                    nas_data_dir=_parse_str_field("nas_data_dir", cur.nas_data_dir) or cur.nas_data_dir,
+                    nas_models_dir=_parse_str_field("nas_models_dir", cur.nas_models_dir) or cur.nas_models_dir,
+                    nas_network_mode=_parse_str_field("nas_network_mode", cur.nas_network_mode) or cur.nas_network_mode,
+                    relay_url=_parse_str_field("relay_url", cur.relay_url),
+                    relay_token_env=_parse_str_field("relay_token_env", cur.relay_token_env) or cur.relay_token_env,
                     relay_also_serve_local=also_local_raw,
-                    speaker_host=str(body.get("speaker_host") if "speaker_host" in body else cur.speaker_host),
+                    speaker_host=_parse_str_field("speaker_host", cur.speaker_host),
                 )
             except ValueError as exc:
                 return web.json_response({"error": "invalid_connection", "message": str(exc)}, status=400)
@@ -2633,8 +2644,9 @@ class McpServer:
                     )
                     persisted = True
                 except OSError as exc:
+                    logger.warning("Failed persisting connection settings to config.yaml: %s", exc)
                     return web.json_response(
-                        {"error": "persist_failed", "message": f"Failed saving config.yaml: {exc}"},
+                        {"error": "persist_failed", "message": "保存 config.yaml 失败，请检查文件权限与磁盘空间"},
                         status=500,
                     )
 

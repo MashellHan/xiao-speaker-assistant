@@ -316,7 +316,11 @@
                   </div>
                 </form>
 
-                <div class="conn-output-box">
+                <div id="connDraftNotice" class="conn-draft-note" hidden>
+                  正在编辑未保存的模式配置，点击上方「保存连接模式」后自动刷新下方音箱与主机命令。
+                </div>
+
+                <div class="conn-output-box" id="connOutputBox">
                   <div class="conn-cmd-block">
                     <div class="conn-cmd-head">
                       <span>音箱目标地址 (<code class="num">/data/xiaoai-agent/server.txt</code>)</span>

@@ -131,8 +131,14 @@ def test_ssrf_dns_fail_closed_and_redirect_validation(monkeypatch) -> None:
 
 
 def test_open_in_edge_command_building_dry_run_and_mocked_subprocess(monkeypatch) -> None:
-    cmd = build_edge_open_command("https://example.com/docs?p=1")
-    assert cmd == ["open", "-a", "Microsoft Edge", "https://example.com/docs?p=1"]
+    expected_docs_cmd = build_edge_open_command("https://example.com/docs?p=1")
+    assert expected_docs_cmd[-1] == "https://example.com/docs?p=1"
+    assert build_edge_open_command("https://example.com/docs?p=1", platform="darwin") == [
+        "open",
+        "-a",
+        "Microsoft Edge",
+        "https://example.com/docs?p=1",
+    ]
 
     called_cmds: list[tuple[list[str], bool]] = []
 
@@ -142,18 +148,18 @@ def test_open_in_edge_command_building_dry_run_and_mocked_subprocess(monkeypatch
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
+    expected_preview_cmd = build_edge_open_command("https://example.com/preview")
     dry_json = json.loads(open_in_edge("https://example.com/preview", dry_run=True))
     assert dry_json["status"] == "dry_run"
-    assert dry_json["browser"] == "Microsoft Edge"
     assert dry_json["url"] == "https://example.com/preview"
-    assert dry_json["command"] == ["open", "-a", "Microsoft Edge", "https://example.com/preview"]
+    assert dry_json["command"] == expected_preview_cmd
     assert called_cmds == []
 
+    expected_live_cmd = build_edge_open_command("https://example.com/live")
     opened_json = json.loads(open_in_edge("https://example.com/live"))
     assert opened_json["status"] == "opened"
-    assert opened_json["browser"] == "Microsoft Edge"
-    assert opened_json["command"] == ["open", "-a", "Microsoft Edge", "https://example.com/live"]
-    assert called_cmds == [(["open", "-a", "Microsoft Edge", "https://example.com/live"], False)]
+    assert opened_json["command"] == expected_live_cmd
+    assert called_cmds == [(expected_live_cmd, False)]
 
     with pytest.raises(ValueError):
         open_in_edge("javascript:alert(1)")
@@ -349,7 +355,7 @@ def test_mcp_server_registers_and_dispatches_edge_and_mac_tools(
     assert dry_resp["result"]["isError"] is False
     dry_data = json.loads(dry_resp["result"]["content"][0]["text"])
     assert dry_data["status"] == "dry_run"
-    assert dry_data["command"] == ["open", "-a", "Microsoft Edge", "https://example.com"]
+    assert dry_data["command"] == build_edge_open_command("https://example.com")
 
     launched: list[list[str]] = []
     monkeypatch.setattr(
@@ -373,7 +379,7 @@ def test_mcp_server_registers_and_dispatches_edge_and_mac_tools(
     )
     assert open_resp is not None
     assert open_resp["result"]["isError"] is False
-    assert launched == [["open", "-a", "Microsoft Edge", "https://example.com/app"]]
+    assert launched == [build_edge_open_command("https://example.com/app")]
 
     bad_edge = asyncio.run(
         server.handle_message(

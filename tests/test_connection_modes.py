@@ -86,6 +86,9 @@ def test_connection_modes_validation_and_plan_generation() -> None:
     svc_host = compose_host["services"]["xiao-speaker-assistant"]
     assert svc_host["network_mode"] == "host"
     assert "ports" not in svc_host
+    # Host network mode passes custom nas_console_port via --mcp-port so container binds the expected port!
+    assert "--mcp-port" in svc_host["command"]
+    assert svc_host["command"][svc_host["command"].index("--mcp-port") + 1] == "4497"
 
     # 3. WAN Relay mode
     cfg.connection.mode = "wan_relay"
@@ -95,15 +98,26 @@ def test_connection_modes_validation_and_plan_generation() -> None:
     assert "--clear-tunnel" not in plan_relay["computed"]["speaker_deploy_cmd"]
     assert "--mode wan_relay" in plan_relay["computed"]["host_start_cmd"]
 
-    # 4. Validation rejects invalid inputs
+    # 4. Validation rejects invalid inputs (docker volume colon/var injection, host:port, relay query secrets)
+    assert validate_connection_fields(mode="lan_pc", lan_host="[fd00::1]")["lan_host"] == "fd00::1"
     with pytest.raises(ValueError, match="Unsupported connection mode"):
         validate_connection_fields(mode="bluetooth")
     with pytest.raises(ValueError, match="Relay URL"):
         validate_connection_fields(mode="wan_relay", relay_url="")
     with pytest.raises(ValueError, match="ws:// or wss://"):
         validate_connection_fields(mode="wan_relay", relay_url="https://relay.example.com")
+    with pytest.raises(ValueError, match="query parameters"):
+        validate_connection_fields(mode="wan_relay", relay_url="wss://relay.example.com/ws?token=secret")
+    with pytest.raises(ValueError, match="credentials"):
+        validate_connection_fields(mode="wan_relay", relay_url="wss://user:pass@relay.example.com/ws")
     with pytest.raises(ValueError, match="Invalid lan_host"):
         validate_connection_fields(mode="lan_pc", lan_host="192.168.1.1; rm -rf /")
+    with pytest.raises(ValueError, match="Invalid lan_host"):
+        validate_connection_fields(mode="lan_pc", lan_host="192.168.1.1:8080")
+    with pytest.raises(ValueError, match="Invalid nas_data_dir"):
+        validate_connection_fields(mode="lan_nas", nas_data_dir="/tmp:/etc:rw")
+    with pytest.raises(ValueError, match="Invalid nas_models_dir"):
+        validate_connection_fields(mode="lan_nas", nas_models_dir="${HOME}/models")
     with pytest.raises(ValueError, match="Invalid lan_port"):
         validate_connection_fields(mode="lan_pc", lan_port=70000)
 
@@ -209,7 +223,15 @@ def test_web_console_connection_api_persists_all_three_modes_and_enforces_securi
                 assert reloaded_nas.connection.nas_host == "192.168.1.99"
                 assert reloaded_nas.speaker.ws_port == 4499
 
-                # 6. Validation errors return HTTP 400
+                # 6. Null string fields are normalized to empty (never literal "None"), and validation errors return 400
+                r_null = await client.post(
+                    f"{base}/api/connection",
+                    json={"mode": "lan_pc", "lan_host": None, "speaker_host": None},
+                )
+                assert r_null.status_code == 200
+                assert r_null.json()["connection"]["config"]["lan_host"] == ""
+                assert r_null.json()["connection"]["config"]["speaker_host"] == ""
+
                 r_bad = await client.post(
                     f"{base}/api/connection",
                     json={"mode": "wan_relay", "relay_url": ""},

@@ -974,11 +974,28 @@
   });
 
   let selectedConnMode = "lan_pc";
+  let savedConnMode = "lan_pc";
+  let connFormDirty = false;
+
+  const connModeLabels = {
+    lan_pc: "局域网电脑直连",
+    lan_nas: "局域网 NAS Docker",
+    wan_relay: "跨网中继模式",
+  };
+
+  function syncConnDraftNotice() {
+    const notice = $("connDraftNotice");
+    if (notice) {
+      notice.hidden = !(connFormDirty || selectedConnMode !== savedConnMode);
+    }
+  }
 
   function applyConnModeUI(mode) {
     selectedConnMode = mode || "lan_pc";
     document.querySelectorAll("[data-conn-mode]").forEach((btn) => {
-      btn.setAttribute("aria-checked", String(btn.getAttribute("data-conn-mode") === selectedConnMode));
+      const isChecked = btn.getAttribute("data-conn-mode") === selectedConnMode;
+      btn.setAttribute("aria-checked", String(isChecked));
+      btn.setAttribute("tabindex", isChecked ? "0" : "-1");
     });
     document.querySelectorAll("[data-conn-section]").forEach((el) => {
       el.hidden = el.getAttribute("data-conn-section") !== selectedConnMode;
@@ -987,34 +1004,17 @@
     if (composeDetails) {
       composeDetails.hidden = selectedConnMode !== "lan_nas";
     }
+    syncConnDraftNotice();
   }
 
-  function renderConnectionSection(connData) {
+  function renderConnectionSection(connData, { force = false } = {}) {
     if (!connData) return;
     const cfg = connData.config || {};
     const computed = connData.computed || {};
-    const modeLabels = {
-      lan_pc: "局域网电脑直连",
-      lan_nas: "局域网 NAS Docker",
-      wan_relay: "跨网中继模式",
-    };
     const runtimeMode = connData.runtime_mode || connData.mode || "lan_pc";
     const cfgMode = connData.mode || "lan_pc";
-    $("connRuntimeBadge").textContent = `运行中：${modeLabels[runtimeMode] || runtimeMode}`;
-    applyConnModeUI(cfgMode);
-
-    $("connSpeakerHost").value = cfg.speaker_host || "";
-    $("connLanHost").value = cfg.lan_host || "";
-    $("connLanPort").value = String(cfg.lan_port ?? 4399);
-    $("connNasHost").value = cfg.nas_host || "";
-    $("connNasPort").value = String(cfg.nas_port ?? 4399);
-    $("connNasConsolePort").value = String(cfg.nas_console_port ?? 4397);
-    $("connNasNetMode").value = cfg.nas_network_mode || "bridge";
-    $("connNasDataDir").value = cfg.nas_data_dir || "./data";
-    $("connNasModelsDir").value = cfg.nas_models_dir || "./models";
-    $("connRelayUrl").value = cfg.relay_url || "";
-    $("connRelayTokenEnv").value = cfg.relay_token_env || "XSA_RELAY_TOKEN";
-    $("connRelayAlsoLocal").checked = Boolean(cfg.relay_also_serve_local ?? true);
+    savedConnMode = cfgMode;
+    $("connRuntimeBadge").textContent = `运行中：${connModeLabels[runtimeMode] || runtimeMode}`;
 
     const detectedIp = connData.detected_lan_ip || "";
     $("connDetectedIpHint").textContent = detectedIp
@@ -1024,8 +1024,8 @@
     const restartBanner = $("connRestartBanner");
     if (connData.restart_required) {
       restartBanner.hidden = false;
-      $("connConfiguredModeLabel").textContent = modeLabels[cfgMode] || cfgMode;
-      $("connRunningModeLabel").textContent = runtimeMode;
+      $("connConfiguredModeLabel").textContent = connModeLabels[cfgMode] || cfgMode;
+      $("connRunningModeLabel").textContent = connModeLabels[runtimeMode] || runtimeMode;
     } else {
       restartBanner.hidden = true;
     }
@@ -1034,13 +1034,76 @@
     $("connDeployCmdOut").textContent = computed.speaker_deploy_cmd || "";
     $("connHostCmdOut").textContent = computed.host_start_cmd || "";
     $("connNasComposeOut").textContent = computed.nas_docker_compose || "";
+
+    if (!connFormDirty || force) {
+      connFormDirty = false;
+      applyConnModeUI(cfgMode);
+      $("connSpeakerHost").value = cfg.speaker_host || "";
+      $("connLanHost").value = cfg.lan_host || "";
+      $("connLanPort").value = String(cfg.lan_port ?? 4399);
+      $("connNasHost").value = cfg.nas_host || "";
+      $("connNasPort").value = String(cfg.nas_port ?? 4399);
+      $("connNasConsolePort").value = String(cfg.nas_console_port ?? 4397);
+      $("connNasNetMode").value = cfg.nas_network_mode || "bridge";
+      $("connNasDataDir").value = cfg.nas_data_dir || "./data";
+      $("connNasModelsDir").value = cfg.nas_models_dir || "./models";
+      $("connRelayUrl").value = cfg.relay_url || "";
+      $("connRelayTokenEnv").value = cfg.relay_token_env || "XSA_RELAY_TOKEN";
+      $("connRelayAlsoLocal").checked = Boolean(cfg.relay_also_serve_local ?? true);
+    }
+    syncConnDraftNotice();
   }
 
-  document.querySelectorAll("[data-conn-mode]").forEach((btn) => {
+  const connModeButtons = Array.from(document.querySelectorAll("[data-conn-mode]"));
+  connModeButtons.forEach((btn, idx) => {
     btn.addEventListener("click", () => {
+      connFormDirty = true;
       applyConnModeUI(btn.getAttribute("data-conn-mode") || "lan_pc");
     });
+    btn.addEventListener("keydown", (e) => {
+      let nextIdx = -1;
+      if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+        nextIdx = (idx + 1) % connModeButtons.length;
+      } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+        nextIdx = (idx - 1 + connModeButtons.length) % connModeButtons.length;
+      }
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        const nextBtn = connModeButtons[nextIdx];
+        connFormDirty = true;
+        applyConnModeUI(nextBtn.getAttribute("data-conn-mode") || "lan_pc");
+        nextBtn.focus();
+      }
+    });
   });
+
+  $("connectionForm").addEventListener("input", () => {
+    connFormDirty = true;
+    syncConnDraftNotice();
+  });
+  $("connectionForm").addEventListener("change", () => {
+    connFormDirty = true;
+    syncConnDraftNotice();
+  });
+
+  async function copyTextSafe(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    if (!ok) {
+      throw new Error("execCommand copy rejected");
+    }
+  }
 
   document.querySelectorAll("[data-copy-target]").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
@@ -1050,7 +1113,7 @@
       const text = ($(targetId)?.textContent || "").trim();
       if (!text) return;
       try {
-        await navigator.clipboard.writeText(text);
+        await copyTextSafe(text);
         showToast("已复制到剪贴板");
       } catch {
         showToast("复制失败，请手动选中复制", true);
@@ -1082,8 +1145,9 @@
         method: "POST",
         body: JSON.stringify(payload),
       });
+      connFormDirty = false;
       if (res.connection) {
-        renderConnectionSection(res.connection);
+        renderConnectionSection(res.connection, { force: true });
       }
       showToast("连接模式配置已保存");
       await loadAll();
