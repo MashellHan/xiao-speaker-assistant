@@ -210,7 +210,7 @@ def test_web_console_endpoints_settings_memories_and_mcp_auth(tmp_path: Path, mo
         base = f"http://127.0.0.1:{port}"
         try:
             async with httpx.AsyncClient() as client:
-                # 1. GET / serves console HTML with Furrow tokens & no auth required
+                # 1. GET / serves console HTML with Furrow tokens, inline SVG favicon & site icon, no auth required
                 idx = await client.get(f"{base}/")
                 assert idx.status_code == 200
                 assert "text/html" in idx.headers["content-type"]
@@ -218,6 +218,21 @@ def test_web_console_endpoints_settings_memories_and_mcp_auth(tmp_path: Path, mo
                 assert "--color-paper" in idx.text
                 assert "tabular-nums" in idx.text
                 assert "prefers-reduced-motion" in idx.text
+                assert "__FAVICON_DATA_URI__" not in idx.text
+                assert 'rel="icon" type="image/svg+xml" href="data:image/svg+xml' in idx.text
+                assert '<img src="data:image/svg+xml' in idx.text
+
+                # 1b. Favicon routes return SVG icon directly and are allowlisted on relay console proxy
+                for fav_path in ("/favicon.svg", "/favicon.ico", "/assets/favicon.svg"):
+                    fav_resp = await client.get(f"{base}{fav_path}")
+                    assert fav_resp.status_code == 200
+                    assert "image/svg+xml" in fav_resp.headers["content-type"]
+                    assert "<svg" in fav_resp.text
+
+                from xiao_speaker_assistant.voice.relay_client import RelayConsoleClient
+
+                assert RelayConsoleClient._is_path_allowed("/favicon.svg") is True
+                assert RelayConsoleClient._is_path_allowed("/favicon.ico") is True
 
                 # 2. /mcp strictly enforces Bearer auth & rejects Origin
                 unauth_mcp = await client.post(

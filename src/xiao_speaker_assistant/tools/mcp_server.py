@@ -63,7 +63,12 @@ from xiao_speaker_assistant.voice.voice_catalog import (
     normalize_edge_rate,
     resolve_edge_voice,
 )
-from xiao_speaker_assistant.web import load_console_css, load_console_html, load_console_js
+from xiao_speaker_assistant.web import (
+    load_console_css,
+    load_console_html,
+    load_console_js,
+    load_favicon_svg,
+)
 from xiao_speaker_assistant.web.auth import CONSOLE_COOKIE_NAME, ConsoleAuthGuard
 
 logger = logging.getLogger(__name__)
@@ -2070,6 +2075,14 @@ class McpServer:
                 headers={"Cache-Control": "no-store"},
             )
 
+        async def handle_favicon(_request: web.Request) -> web.Response:
+            return web.Response(
+                text=load_favicon_svg(),
+                content_type="image/svg+xml",
+                charset="utf-8",
+                headers={"Cache-Control": "public, max-age=86400"},
+            )
+
         async def handle_api_auth_status(request: web.Request) -> web.Response:
             is_local = guard.is_direct_local_request(request)
             authed = guard.has_valid_console_auth(request)
@@ -2672,6 +2685,8 @@ class McpServer:
             )
             return web.json_response({"status": "updated", "persisted": persisted, "connection": plan})
 
+        push_speaker_sem = asyncio.Semaphore(1)
+
         async def handle_api_connection_push_speaker(request: web.Request) -> web.Response:
             from xiao_speaker_assistant.connection_modes import derive_speaker_server_url
             from xiao_speaker_assistant.voice.speaker_deployer import validate_server_url
@@ -2693,6 +2708,14 @@ class McpServer:
 
             raw_url = body.get("server_url")
             if raw_url is None or str(raw_url).strip() == "":
+                if self._config.connection.mode == "wan_relay":
+                    return web.json_response(
+                        {
+                            "error": "relay_requires_ssh",
+                            "message": "切换到跨网中继模式需要配置音箱密钥与 SSH 隧道，请使用下方 SSH 命令完成部署。",
+                        },
+                        status=400,
+                    )
                 target_url = derive_speaker_server_url(self._config.connection)
             else:
                 if not isinstance(raw_url, str):
@@ -2704,7 +2727,7 @@ class McpServer:
 
             if "<" in target_url or ">" in target_url:
                 return web.json_response(
-                    {"error": "invalid_server_url", "message": "请先填写实际的主机/NAS 局域网 IP 或中继域名并保存"},
+                    {"error": "invalid_server_url", "message": "请先填写实际的主机/NAS 局域网 IP 并保存"},
                     status=400,
                 )
             try:
@@ -2726,27 +2749,34 @@ class McpServer:
                     status=400,
                 )
 
-            try:
-                res = await asyncio.wait_for(
-                    self._on_push_speaker_target(validated_url, clear_tunnel),
-                    timeout=15.0,
-                )
-            except asyncio.TimeoutError:
+            if push_speaker_sem.locked():
                 return web.json_response(
-                    {"error": "timeout", "message": "推送到音箱超时，请确认音箱在线后重试"},
-                    status=504,
+                    {"error": "busy", "message": "正在向音箱推送配置，请勿重复点击"},
+                    status=429,
                 )
-            except RuntimeError as exc:
-                return web.json_response(
-                    {"error": "speaker_offline", "message": str(exc)},
-                    status=503,
-                )
-            except Exception:
-                logger.exception("Failed pushing new target URL to speaker")
-                return web.json_response(
-                    {"error": "push_failed", "message": "推送音箱配置失败，请检查后端日志"},
-                    status=500,
-                )
+
+            async with push_speaker_sem:
+                try:
+                    res = await asyncio.wait_for(
+                        self._on_push_speaker_target(validated_url, clear_tunnel),
+                        timeout=15.0,
+                    )
+                except asyncio.TimeoutError:
+                    return web.json_response(
+                        {"error": "timeout", "message": "推送到音箱超时，请确认音箱在线后重试"},
+                        status=504,
+                    )
+                except RuntimeError as exc:
+                    return web.json_response(
+                        {"error": "speaker_offline", "message": str(exc)},
+                        status=503,
+                    )
+                except Exception:
+                    logger.exception("Failed pushing new target URL to speaker")
+                    return web.json_response(
+                        {"error": "push_failed", "message": "推送音箱配置失败，请检查后端日志"},
+                        status=500,
+                    )
             return web.json_response(res)
 
         async def handle_api_debug_ask(request: web.Request) -> web.Response:
@@ -2880,6 +2910,9 @@ class McpServer:
         app.router.add_get("/health", handle_health)
 
         app.router.add_get("/", handle_console_index)
+        app.router.add_get("/favicon.svg", handle_favicon)
+        app.router.add_get("/favicon.ico", handle_favicon)
+        app.router.add_get("/assets/favicon.svg", handle_favicon)
         app.router.add_get("/assets/console.css", handle_console_css)
         app.router.add_get("/assets/console.js", handle_console_js)
         app.router.add_get("/api/auth/status", handle_api_auth_status)

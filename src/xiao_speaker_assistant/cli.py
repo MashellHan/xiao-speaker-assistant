@@ -952,6 +952,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Select ASR engine when `--asr sense_voice` is active",
     )
     up_p.add_argument(
+        "--install-service",
+        action="store_true",
+        help="Install & start background auto-start service (macOS LaunchAgent / Linux systemd --user) automatically",
+    )
+    up_p.add_argument(
         "--skip-models",
         action="store_true",
         help="Skip automatic local model check/download",
@@ -984,25 +989,60 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "init":
         return cmd_init(args.config, force=args.force)
     if args.command == "up":
-        from xiao_speaker_assistant.launcher import ensure_config_and_models, run_interactive_up_wizard
+        from xiao_speaker_assistant.launcher import (
+            ensure_config_and_models,
+            run_interactive_up_wizard,
+            speech_models_ready,
+        )
 
         cfg_path = Path(args.config) if args.config else Path("config.yaml")
-        cfg = ensure_config_and_models(cfg_path, skip_models=bool(args.skip_models))
-        res = run_interactive_up_wizard(
-            cfg,
-            cfg_path,
-            mode_override=args.mode,
-            speaker_host_override=args.speaker_host,
-            non_interactive=bool(args.yes),
-        )
+        # Step 1: ensure config.yaml exists first (defer model download until after mode/asr overrides
+        # so `lan_nas` compose-only or `--asr xiaoai_asr` never downloads 515 MB unnecessarily).
+        cfg = ensure_config_and_models(cfg_path, skip_models=True)
+        if args.provider:
+            cfg.llm.default_provider = args.provider
+        if args.asr:
+            cfg.speech.asr_provider = args.asr
+        if args.asr_model:
+            cfg.speech.asr_model = args.asr_model
+        def _ensure_models_if_needed(active_cfg: AppConfig) -> None:
+            if not args.skip_models and not speech_models_ready(active_cfg):
+                models_dir = Path(active_cfg.speech.models_dir).expanduser()
+                print(f"→ 检测到本地唤醒/语音模型未就绪，自动下载到 {models_dir} ...")
+                download_models(models_dir, list(active_cfg.speech.local_keywords))
+
+        try:
+            res = run_interactive_up_wizard(
+                cfg,
+                cfg_path,
+                mode_override=args.mode,
+                speaker_host_override=args.speaker_host,
+                install_service_flag=bool(args.install_service),
+                non_interactive=bool(args.yes),
+                ensure_models_fn=_ensure_models_if_needed,
+            )
+        except (ValueError, EOFError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            print("\n已取消启动。")
+            return 130
         if not res["should_serve"]:
             return 0
         cfg = res["config"]  # type: ignore[assignment]
+        _ensure_models_if_needed(cfg)
+        if res["mode"] in {"lan_pc", "lan_nas"}:
+            cfg.speaker.ws_host = "0.0.0.0"
+        if sys.platform == "darwin" and res["mode"] == "lan_pc":
+            print(
+                "→ 提示：macOS 如开启了防火墙拦截局域网直连，建议改用 `./scripts/start_mac_gateway.sh --mode lan_pc` "
+                "或运行 `uv run xsa up --mode lan_pc --install-service`（内置系统 python3 桥接 + 防休眠）。"
+            )
         serve_args = argparse.Namespace(
             command="serve",
             config=str(cfg_path),
             mode=res["mode"],
-            host="0.0.0.0" if res["mode"] in {"lan_pc", "lan_nas"} else None,
+            host=cfg.speaker.ws_host,
             port=cfg.speaker.ws_port if res["mode"] in {"lan_pc", "lan_nas"} else None,
             mcp_host="0.0.0.0" if res["mode"] == "lan_nas" else None,
             mcp_port=cfg.connection.nas_console_port if res["mode"] == "lan_nas" else None,
@@ -1012,10 +1052,6 @@ def main(argv: list[str] | None = None) -> int:
             relay_token_env=cfg.connection.relay_token_env,
             provider=args.provider,
         )
-        if serve_args.asr:
-            cfg.speech.asr_provider = serve_args.asr
-        if serve_args.asr_model:
-            cfg.speech.asr_model = serve_args.asr_model
         asyncio.run(_serve_async(cfg, serve_args))
         return 0
     config = load_config(args.config)

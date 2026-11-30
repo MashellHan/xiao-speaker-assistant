@@ -34,7 +34,8 @@ brew install uv ffmpeg
 # 安装 Python 依赖（中国大陆用户可追加 --default-index https://mirrors.aliyun.com/pypi/simple）
 uv sync --extra dev
 
-# 一条命令搞定：自动生成 config.yaml、自动下载缺失语音模型、交互选择「局域网电脑 / NAS Docker / 跨网中继」并启动
+# 一条命令搞定：自动生成 config.yaml、自动下载缺失语音模型、交互选择「局域网电脑 / NAS Docker / 跨网中继」
+# 可选顺手配置后台开机自启+防休眠（或直接追加 --install-service）
 uv run xsa up
 ```
 

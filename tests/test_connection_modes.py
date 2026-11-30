@@ -307,9 +307,9 @@ def test_one_step_up_launcher_auto_init_models_mode_switch_and_nas_compose(tmp_p
     assert cfg_path.is_file()
     assert len(models_downloaded) == 1
 
-    # 1. Interactive choice: LAN PC + auto SSH speaker switch
+    # 1. Interactive choice: LAN PC + auto SSH speaker switch + decline autostart
     switched_calls: list[tuple[str, str, bool]] = []
-    answers = iter(["1", "192.168.1.88", "4399", "192.168.1.50", "y"])
+    answers = iter(["1", "192.168.1.88", "4399", "192.168.1.50", "y", "n"])
 
     def fake_ssh_switch(host: str, url: str, clear_tunnel: bool) -> tuple[bool, str]:
         switched_calls.append((host, url, clear_tunnel))
@@ -333,9 +333,43 @@ def test_one_step_up_launcher_auto_init_models_mode_switch_and_nas_compose(tmp_p
 
     assert res_pc["mode"] == "lan_pc"
     assert res_pc["should_serve"] is True
+    assert res_pc["service_installed"] is False
     assert res_pc["speaker_switched"] is True
     assert switched_calls == [("192.168.1.50", "ws://192.168.1.88:4399", True)]
     assert load_config(cfg_path).connection.lan_host == "192.168.1.88"
+
+    # 1b. Non-TTY mode never calls input_fn even when mode_override is None
+    _sys.stdin.isatty = lambda: False  # type: ignore[method-assign]
+    try:
+        res_nontty = run_interactive_up_wizard(
+            load_config(cfg_path),
+            cfg_path,
+            input_fn=lambda _p: (_ for _ in ()).throw(AssertionError("should not prompt without TTY")),
+            out=lambda _s: None,
+        )
+    finally:
+        _sys.stdin.isatty = orig_isatty  # type: ignore[method-assign]
+    assert res_nontty["mode"] == "lan_pc"
+    assert res_nontty["should_serve"] is True
+
+    # 1c. Auto-start service installation (--install-service) ensures models first and skips foreground serve
+    service_calls: list[tuple[str, Path]] = []
+    ensured_models: list[str] = []
+
+    res_svc = run_interactive_up_wizard(
+        load_config(cfg_path),
+        cfg_path,
+        mode_override="lan_pc",
+        install_service_flag=True,
+        non_interactive=True,
+        out=lambda _s: None,
+        ensure_models_fn=lambda c: ensured_models.append(c.connection.mode),
+        service_install_fn=lambda c, p: (service_calls.append((c.connection.mode, p)) or (True, "installed")),
+    )
+    assert res_svc["service_installed"] is True
+    assert res_svc["should_serve"] is False
+    assert ensured_models == ["lan_pc"]
+    assert service_calls == [("lan_pc", cfg_path)]
 
     # 2. Non-interactive NAS mode generates docker-compose.nas.yml and does not block serving locally
     cfg2 = load_config(cfg_path)
@@ -353,6 +387,80 @@ def test_one_step_up_launcher_auto_init_models_mode_switch_and_nas_compose(tmp_p
     assert isinstance(compose_file, Path) and compose_file.is_file()
     compose_data = yaml.safe_load(compose_file.read_text(encoding="utf-8"))
     assert "xiao-speaker-assistant" in compose_data["services"]
+
+    # 3. `xsa up --mode wan_relay --yes` without relay_url returns exit code 2 cleanly (no traceback)
+    from xiao_speaker_assistant.cli import main as cli_main
+
+    rc_bad = cli_main(["--config", str(cfg_path), "up", "--mode", "wan_relay", "--yes", "--skip-models"])
+    assert rc_bad == 2
+
+
+def test_install_autostart_service_macos_and_linux(tmp_path: Path) -> None:
+    from xiao_speaker_assistant.launcher import (
+        SYSTEMD_SERVICE_NAME,
+        install_autostart_service,
+        render_systemd_user_unit,
+    )
+
+    cfg_path = tmp_path / "config.yaml"
+    cfg = AppConfig()
+    cfg.connection.mode = "lan_pc"
+    cfg.speech.asr_provider = "sense_voice"
+    cfg.speech.asr_model = "sense_voice"
+
+    # macOS LaunchAgent installer invocation
+    mac_cmds: list[list[str]] = []
+
+    def fake_runner(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        mac_cmds.append(list(argv))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    ok_mac, msg_mac = install_autostart_service(
+        cfg,
+        cfg_path,
+        platform="darwin",
+        runner=fake_runner,
+    )
+    assert ok_mac is True
+    assert "LaunchAgents" in msg_mac
+    assert any("install_launchagent.py" in " ".join(c) and "--mode" in c and "lan_pc" in c and "--keep-awake" in c for c in mac_cmds)
+    assert any(c[:2] == ["launchctl", "bootstrap"] for c in mac_cmds)
+
+    # Linux systemd --user installer writes unit file in tmp_path & invokes systemctl
+    linux_cmds: list[list[str]] = []
+
+    def fake_linux_runner(argv: list[str], **_kwargs: Any) -> SimpleNamespace:
+        linux_cmds.append(list(argv))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    unit_dir = tmp_path / "systemd-user"
+    ok_lin, msg_lin = install_autostart_service(
+        cfg,
+        cfg_path,
+        repo_root=tmp_path,
+        platform="linux",
+        unit_dir=unit_dir,
+        runner=fake_linux_runner,
+    )
+    assert ok_lin is True
+    assert SYSTEMD_SERVICE_NAME in msg_lin
+    unit_file = unit_dir / SYSTEMD_SERVICE_NAME
+    assert unit_file.is_file()
+    unit_text = unit_file.read_text(encoding="utf-8")
+    assert "serve --mode lan_pc" in unit_text
+    assert ["systemctl", "--user", "enable", "--now", SYSTEMD_SERVICE_NAME] in linux_cmds
+
+    # render_systemd_user_unit includes --relay for wan_relay
+    relay_unit = render_systemd_user_unit(
+        repo_root=tmp_path,
+        config_path=cfg_path,
+        mode="wan_relay",
+        asr="sense_voice",
+        asr_model="sense_voice",
+        relay_url="wss://relay.example.com/xsa",
+    )
+    assert "--mode wan_relay" in relay_unit
+    assert "--relay wss://relay.example.com/xsa" in relay_unit
 
 
 def test_live_ws_push_speaker_target_endpoint_and_security(tmp_path: Path) -> None:
@@ -427,7 +535,7 @@ def test_live_ws_push_speaker_target_endpoint_and_security(tmp_path: Path) -> No
                 )
                 assert r_bad.status_code == 400
 
-                # Valid push sends run_shell with server.txt update, tunnel.conf removal, and detached restart
+                # Valid push sends run_shell with server.txt update, tunnel.conf removal, and detached start-stop-daemon restart
                 r_ok = await client.post(
                     f"{base}/api/connection/push-speaker",
                     json={"server_url": "ws://192.168.1.88:4399", "clear_tunnel": True},
@@ -436,7 +544,53 @@ def test_live_ws_push_speaker_target_endpoint_and_security(tmp_path: Path) -> No
                 data = r_ok.json()
                 assert data["status"] == "switched"
                 assert data["acked"] is True
-                assert any("ws://192.168.1.88:4399" in s and "rm -f /data/xiaoai-agent/tunnel.conf" in s for s in sent_payloads)
+                assert any(
+                    "ws://192.168.1.88:4399" in s
+                    and "rm -f /data/xiaoai-agent/tunnel.conf" in s
+                    and "start-stop-daemon -S -b -x /bin/sh" in s
+                    for s in sent_payloads
+                )
+
+                # Query token is redacted in response URL, and control chars are rejected
+                r_tok = await client.post(
+                    f"{base}/api/connection/push-speaker",
+                    json={"server_url": "wss://relay.example.com/ws/speaker?token=supersecret", "clear_tunnel": False},
+                )
+                assert r_tok.status_code == 200
+                assert "supersecret" not in r_tok.text
+                assert "REDACTED" in r_tok.json()["server_url"]
+
+                r_ctrl = await client.post(
+                    f"{base}/api/connection/push-speaker",
+                    json={"server_url": "ws://192.168.1.88:4399/\nrm -rf /"},
+                )
+                assert r_ctrl.status_code == 400
+
+                # Default wan_relay push without explicit server_url is blocked (400) so speaker is not stranded
+                cfg.connection.mode = "wan_relay"
+                cfg.connection.relay_url = "wss://relay.example.com/xsa"
+                r_wan = await client.post(f"{base}/api/connection/push-speaker", json={})
+                assert r_wan.status_code == 400
+                cfg.connection.mode = "lan_pc"
+
+                # Relay-only connection without recent speaker audio (when pipeline active) returns 503
+                gw._pipeline = SimpleNamespace(awake=False)  # type: ignore[assignment]
+                gw._relay_connections.add(fake_conn)
+                r_off = await client.post(
+                    f"{base}/api/connection/push-speaker",
+                    json={"server_url": "ws://192.168.1.88:4399"},
+                )
+                assert r_off.status_code == 503
+                gw._relay_connections.discard(fake_conn)
+                gw._pipeline = None
+
+                # RPC timeout raises TimeoutError (mapped to HTTP 504, never false HTTP 200)
+                async def drop_send(data: Any) -> None:
+                    return None
+
+                fake_conn.send = drop_send  # type: ignore[method-assign]
+                with pytest.raises(asyncio.TimeoutError):
+                    await gw.switch_speaker_endpoint("ws://192.168.1.88:4399", timeout=0.05)
         finally:
             await runner.cleanup()
 

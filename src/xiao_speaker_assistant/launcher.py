@@ -1,12 +1,13 @@
-"""Interactive one-step launcher (`xsa up`) combining init, model download, mode selection, speaker switch, and serve."""
+"""Interactive one-step launcher (`xsa up`) combining init, model download, mode selection, speaker switch, auto-start install, and serve."""
 
 from __future__ import annotations
 
 import logging
 import os
+import subprocess
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from xiao_speaker_assistant.config import (
     AppConfig,
@@ -32,6 +33,10 @@ logger = logging.getLogger(__name__)
 
 InputFn = Callable[[str], str]
 OutputFn = Callable[[str], None]
+RunFn = Callable[..., Any]
+
+LAUNCHAGENT_LABEL = "com.mashellhan.xiao-speaker-assistant"
+SYSTEMD_SERVICE_NAME = "xiao-speaker-assistant.service"
 
 
 def speech_models_ready(config: AppConfig) -> bool:
@@ -74,6 +79,138 @@ def _prompt_yes_no(prompt: str, *, default: bool, input_fn: InputFn) -> bool:
     return raw in {"y", "yes", "1", "true", "是"}
 
 
+def render_systemd_user_unit(
+    *,
+    repo_root: Path,
+    config_path: Path,
+    mode: str,
+    asr: str,
+    asr_model: str,
+    relay_url: str = "",
+) -> str:
+    """Render a Linux `systemd --user` service unit for background auto-start."""
+    venv_xsa = repo_root / ".venv" / "bin" / "xsa"
+    exec_bin = str(venv_xsa) if venv_xsa.is_file() else "xsa"
+    args = [
+        exec_bin,
+        "--config",
+        str(config_path.resolve()),
+        "serve",
+        "--mode",
+        mode,
+        "--asr",
+        asr,
+        "--asr-model",
+        asr_model,
+    ]
+    if mode == "wan_relay" and relay_url:
+        args.extend(["--relay", relay_url])
+    exec_start = " ".join(args)
+    env_file = Path("~/.config/xiao-speaker-assistant/env").expanduser()
+    return (
+        "[Unit]\n"
+        "Description=Xiao Speaker Assistant (Nomi Voice Gateway)\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"WorkingDirectory={repo_root.resolve()}\n"
+        f"EnvironmentFile=-{env_file}\n"
+        f"ExecStart={exec_start}\n"
+        "Restart=always\n"
+        "RestartSec=3\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+
+
+def install_autostart_service(
+    config: AppConfig,
+    config_path: Path,
+    *,
+    repo_root: Path | None = None,
+    platform: str | None = None,
+    unit_dir: Path | None = None,
+    runner: RunFn = subprocess.run,
+) -> tuple[bool, str]:
+    """Install & start background auto-start service on macOS (LaunchAgent) or Linux (systemd --user)."""
+    plat = (platform or sys.platform).lower()
+    root = (repo_root or Path(__file__).resolve().parent.parent.parent).resolve()
+    mode = config.connection.mode
+    asr = config.speech.asr_provider
+    asr_model = config.speech.asr_model
+    relay = config.connection.relay_url if mode == "wan_relay" else ""
+
+    if plat == "darwin":
+        script = root / "scripts" / "install_launchagent.py"
+        if not script.is_file():
+            return False, f"未找到 {script}"
+        cmd = [
+            sys.executable,
+            str(script),
+            "--install",
+            "--force",
+            "--keep-awake",
+            "--mode",
+            mode,
+            "--asr",
+            asr,
+            "--asr-model",
+            asr_model,
+        ]
+        if relay:
+            cmd.extend(["--relay", relay])
+        res = runner(cmd, capture_output=True, text=True, check=False)
+        if getattr(res, "returncode", 1) != 0:
+            err = (getattr(res, "stderr", "") or getattr(res, "stdout", "")).strip()
+            return False, f"安装 LaunchAgent 失败: {err}"
+        plist_path = Path(f"~/Library/LaunchAgents/{LAUNCHAGENT_LABEL}.plist").expanduser()
+        uid = os.getuid() if hasattr(os, "getuid") else 501
+        runner(
+            ["launchctl", "bootout", f"gui/{uid}/{LAUNCHAGENT_LABEL}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        boot = runner(
+            ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if getattr(boot, "returncode", 1) != 0:
+            err = (getattr(boot, "stderr", "") or "").strip()
+            return False, f"plist 已写入 {plist_path}，但 launchctl 启动失败: {err}"
+        return True, f"已安装并启动 macOS 开机自启（防休眠）：{plist_path}"
+
+    if plat.startswith("linux"):
+        target_unit_dir = (unit_dir or Path("~/.config/systemd/user")).expanduser()
+        target_unit_dir.mkdir(parents=True, exist_ok=True)
+        unit_path = target_unit_dir / SYSTEMD_SERVICE_NAME
+        unit_text = render_systemd_user_unit(
+            repo_root=root,
+            config_path=config_path,
+            mode=mode,
+            asr=asr,
+            asr_model=asr_model,
+            relay_url=relay,
+        )
+        unit_path.write_text(unit_text, encoding="utf-8")
+        runner(["systemctl", "--user", "daemon-reload"], capture_output=True, text=True, check=False)
+        en = runner(
+            ["systemctl", "--user", "enable", "--now", SYSTEMD_SERVICE_NAME],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if getattr(en, "returncode", 1) != 0:
+            err = (getattr(en, "stderr", "") or "").strip()
+            return False, f"已生成 {unit_path}，但 systemctl 启动失败（可手动运行）: {err}"
+        return True, f"已安装并启动 Linux systemd 用户自启服务：{unit_path}"
+
+    return False, f"当前平台 ({plat}) 暂不支持自动注册后台服务，可直接用 `xsa up` 前台运行。"
+
+
 def ensure_config_and_models(
     config_path: Path,
     *,
@@ -109,27 +246,32 @@ def run_interactive_up_wizard(
     *,
     mode_override: str | None = None,
     speaker_host_override: str | None = None,
+    install_service_flag: bool = False,
     non_interactive: bool = False,
     input_fn: InputFn = input,
     out: OutputFn = print,
     ssh_switch_fn: Callable[[str, str, bool], tuple[bool, str]] | None = None,
+    service_install_fn: Callable[[AppConfig, Path], tuple[bool, str]] | None = None,
+    ensure_models_fn: Callable[[AppConfig], None] | None = None,
 ) -> dict[str, object]:
-    """Guide mode choice, persist config, optionally push speaker target / generate NAS compose.
+    """Guide mode choice, persist config, optionally push speaker target / install autostart / generate NAS compose.
 
     Returns a dict with:
       - `config`: updated `AppConfig`
       - `mode`: chosen connection mode (`lan_pc` | `lan_nas` | `wan_relay`)
-      - `should_serve`: True for `lan_pc` / `wan_relay`, False if NAS compose-only
+      - `should_serve`: True to run foreground `serve`, False if background service installed or NAS compose-only
+      - `service_installed`: bool
       - `compose_path`: Path | None (written when mode == `lan_nas`)
       - `speaker_switched`: bool
       - `speaker_url`: str
     """
     detected_ip = detect_lan_ip()
     cur = config.connection
+    is_interactive = (not non_interactive) and sys.stdin.isatty()
 
     if mode_override:
         chosen_mode = mode_override
-    elif non_interactive or not sys.stdin.isatty():
+    elif not is_interactive:
         chosen_mode = cur.mode
     else:
         out("")
@@ -159,8 +301,7 @@ def run_interactive_up_wizard(
     relay_url = cur.relay_url
     speaker_host = (speaker_host_override or "").strip() or cur.speaker_host
 
-    interactive = (not non_interactive) and (mode_override is None or sys.stdin.isatty())
-    if not non_interactive and sys.stdin.isatty():
+    if is_interactive:
         if chosen_mode == "lan_pc":
             lan_host = _prompt_with_default(
                 "本机局域网 IP（直接回车使用自动探测）",
@@ -228,7 +369,7 @@ def run_interactive_up_wizard(
     # If user provided a speaker LAN IP and has SSH key available, push & restart automatically!
     if speaker_host and "<" not in speaker_url and ">" not in speaker_url:
         should_push = True
-        if interactive and not speaker_host_override:
+        if is_interactive and not speaker_host_override:
             should_push = _prompt_yes_no(
                 f"是否立即通过局域网 SSH 将音箱 ({speaker_host}) 切换到 {speaker_url}？",
                 default=True,
@@ -247,13 +388,15 @@ def run_interactive_up_wizard(
                 out("  提示：如果音箱当前连着旧电脑/中继，直接打开旧电脑或 https://nomi.mxhan.com 控制台点「一键推送到在线音箱」即可，无需拷贝 SSH 密钥！")
 
     compose_path: Path | None = None
+    service_installed = False
     should_serve = True
+
     if chosen_mode == "lan_nas":
         compose_path = config_path.parent / "docker-compose.nas.yml"
         compose_path.write_text(render_nas_docker_compose(config), encoding="utf-8")
         out(f"✓ 已生成 NAS 专用编排文件：{compose_path.resolve()}")
         out(f"  在 NAS 上运行：docker compose -f {compose_path.name} up -d")
-        if interactive and not os.environ.get("XSA_IN_DOCKER"):
+        if is_interactive and not os.environ.get("XSA_IN_DOCKER"):
             should_serve = _prompt_yes_no(
                 "是否在当前机器直接启动服务（选 N 仅生成 NAS 配置退出）？",
                 default=False,
@@ -261,6 +404,26 @@ def run_interactive_up_wizard(
             )
         else:
             should_serve = False
+    else:
+        want_autostart = install_service_flag
+        if not want_autostart and is_interactive and not os.environ.get("XSA_IN_DOCKER"):
+            if sys.platform == "darwin" or sys.platform.startswith("linux"):
+                want_autostart = _prompt_yes_no(
+                    "是否顺便配置为后台常驻 + 开机自启（防休眠，无需保持终端打开）？",
+                    default=False,
+                    input_fn=input_fn,
+                )
+        if want_autostart:
+            if ensure_models_fn is not None:
+                ensure_models_fn(config)
+            installer = service_install_fn or install_autostart_service
+            ok, msg = installer(config, config_path)
+            if ok:
+                service_installed = True
+                should_serve = False
+                out(f"✓ {msg}")
+            else:
+                out(f"! {msg}，将继续在前台启动服务。")
 
     # Helpful LLM key reminder without blocking startup
     prov = config.llm.default_provider
@@ -277,6 +440,7 @@ def run_interactive_up_wizard(
         "config": config,
         "mode": chosen_mode,
         "should_serve": should_serve,
+        "service_installed": service_installed,
         "compose_path": compose_path,
         "speaker_switched": speaker_switched,
         "speaker_url": speaker_url,
