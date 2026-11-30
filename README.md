@@ -25,7 +25,7 @@
 
 ## 快速开始
 
-### 1. 安装依赖与初始化配置
+### 1. 一键向导启动（推荐，自动初始化配置 + 下载模型 + 选择模式 + 切换音箱）
 
 ```bash
 # macOS 安装基础工具（Linux 安装 ffmpeg 即可）
@@ -34,12 +34,13 @@ brew install uv ffmpeg
 # 安装 Python 依赖（中国大陆用户可追加 --default-index https://mirrors.aliyun.com/pypi/simple）
 uv sync --extra dev
 
-# 生成 config.yaml 模板并下载本地唤醒/语音模型
-uv run xsa init
-uv run xsa download-models
+# 一条命令搞定：自动生成 config.yaml、自动下载缺失语音模型、交互选择「局域网电脑 / NAS Docker / 跨网中继」并启动
+uv run xsa up
 ```
 
-### 2. 配置大模型（任选其一）并自检
+> **已有在线音箱迁到家里新电脑/NAS（无需拷贝 SSH 密钥）**：在新电脑上跑完 `uv run xsa up` 后，打开当前控制台（如 `https://nomi.mxhan.com/` 或 `http://127.0.0.1:4397/`），在「连接模式与部署配置」里填入新电脑/NAS IP → 保存 → 点击 **「一键推送到在线音箱」**，音箱就会自动切到新主机并重启连接。
+
+### 2. 手动配置大模型（任选其一）并自检
 
 - **最简单（推荐外人上手）：任意 OpenAI 兼容接口（OpenAI / DeepSeek / SiliconFlow / Ollama）**
   ```bash

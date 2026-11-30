@@ -1158,6 +1158,38 @@
     }
   });
 
+  $("pushSpeakerTargetBtn").addEventListener("click", async () => {
+    const targetUrl = ($("connSpeakerUrlOut")?.textContent || "").trim();
+    if (!targetUrl || targetUrl.includes("<") || targetUrl.includes(">")) {
+      showToast("请先填写目标电脑/NAS IP 或中继域名并点击「保存连接模式」", true);
+      return;
+    }
+    if (connFormDirty || selectedConnMode !== savedConnMode) {
+      showToast("你有未保存的模式修改，请先点击「保存连接模式」再推送给音箱", true);
+      return;
+    }
+    const clearTunnel = savedConnMode === "lan_pc" || savedConnMode === "lan_nas";
+    const ok = window.confirm(
+      `确认直接把在线音箱切换到：\n${targetUrl}\n${clearTunnel ? "（将关闭旧中继隧道并重启音箱客户端）" : "（将重启音箱客户端）"}`
+    );
+    if (!ok) return;
+    const btn = $("pushSpeakerTargetBtn");
+    btn.disabled = true;
+    btn.textContent = "推送中…";
+    try {
+      const res = await apiFetch("/api/connection/push-speaker", {
+        method: "POST",
+        body: JSON.stringify({ server_url: targetUrl, clear_tunnel: clearTunnel }),
+      });
+      showToast(`已推送到音箱并重启：${res.server_url}`);
+    } catch (err) {
+      showToast(`推送失败：${err.message}`, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "一键推送到在线音箱";
+    }
+  });
+
   let lastDebugReply = "";
   let debugAudioObjectUrl = null;
 

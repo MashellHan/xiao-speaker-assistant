@@ -825,12 +825,15 @@ async def _serve_async(config: AppConfig, args: argparse.Namespace) -> None:
                 await bridge_runner.cleanup()
             return
         gateway = SpeakerGateway(
-            config,
+            active_config,
             on_query=handle_query,
             on_stream_query=stream_query,
             on_session_reset=reset_all,
             speaker_store=speaker_store,
             trace_store=trace_store,
+        )
+        mcp_server.set_push_speaker_target_handler(
+            lambda url, clear_tunnel: gateway.switch_speaker_endpoint(url, clear_tunnel=clear_tunnel)
         )
         if effective_mode == "wan_relay" and effective_relay_url:
             await run_with_relay(
@@ -919,6 +922,46 @@ def main(argv: list[str] | None = None) -> int:
         help="Override default LLM provider",
     )
 
+    up_p = sub.add_parser(
+        "up",
+        help="One-step interactive launcher: auto-init config, download missing models, pick mode (PC/NAS/Relay), switch speaker, and start",
+    )
+    up_p.add_argument("--config", default=argparse.SUPPRESS, help="Path to config.yaml")
+    up_p.add_argument(
+        "--mode",
+        choices=["lan_pc", "lan_nas", "wan_relay"],
+        help="Directly select connection mode without prompting",
+    )
+    up_p.add_argument(
+        "--speaker-host",
+        help="Optional speaker LAN IP to push server.txt & restart automatically via SSH",
+    )
+    up_p.add_argument(
+        "--provider",
+        choices=["opencode", "codex", "codex_api", "openai_compatible", "gemini_api"],
+        help="Override default LLM provider",
+    )
+    up_p.add_argument(
+        "--asr",
+        choices=["sense_voice", "xiaoai_asr"],
+        help="Override speech recognition backend",
+    )
+    up_p.add_argument(
+        "--asr-model",
+        choices=["sense_voice", "paraformer", "doubao_flash", "openai_whisper"],
+        help="Select ASR engine when `--asr sense_voice` is active",
+    )
+    up_p.add_argument(
+        "--skip-models",
+        action="store_true",
+        help="Skip automatic local model check/download",
+    )
+    up_p.add_argument(
+        "--yes",
+        action="store_true",
+        help="Non-interactive mode using existing/default settings",
+    )
+
     bridge_p = sub.add_parser(
         "openai-bridge",
         help="Run local OpenAI-compatible HTTP bridge (/v1/chat/completions & /v1/audio/speech) for open-xiaoai-bridge",
@@ -940,6 +983,41 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     if args.command == "init":
         return cmd_init(args.config, force=args.force)
+    if args.command == "up":
+        from xiao_speaker_assistant.launcher import ensure_config_and_models, run_interactive_up_wizard
+
+        cfg_path = Path(args.config) if args.config else Path("config.yaml")
+        cfg = ensure_config_and_models(cfg_path, skip_models=bool(args.skip_models))
+        res = run_interactive_up_wizard(
+            cfg,
+            cfg_path,
+            mode_override=args.mode,
+            speaker_host_override=args.speaker_host,
+            non_interactive=bool(args.yes),
+        )
+        if not res["should_serve"]:
+            return 0
+        cfg = res["config"]  # type: ignore[assignment]
+        serve_args = argparse.Namespace(
+            command="serve",
+            config=str(cfg_path),
+            mode=res["mode"],
+            host="0.0.0.0" if res["mode"] in {"lan_pc", "lan_nas"} else None,
+            port=cfg.speaker.ws_port if res["mode"] in {"lan_pc", "lan_nas"} else None,
+            mcp_host="0.0.0.0" if res["mode"] == "lan_nas" else None,
+            mcp_port=cfg.connection.nas_console_port if res["mode"] == "lan_nas" else None,
+            asr=args.asr,
+            asr_model=args.asr_model,
+            relay=cfg.connection.relay_url if res["mode"] == "wan_relay" else None,
+            relay_token_env=cfg.connection.relay_token_env,
+            provider=args.provider,
+        )
+        if serve_args.asr:
+            cfg.speech.asr_provider = serve_args.asr
+        if serve_args.asr_model:
+            cfg.speech.asr_model = serve_args.asr_model
+        asyncio.run(_serve_async(cfg, serve_args))
+        return 0
     config = load_config(args.config)
 
     if args.command == "doctor":

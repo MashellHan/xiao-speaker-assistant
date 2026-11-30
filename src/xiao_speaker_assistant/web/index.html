@@ -312,7 +312,10 @@
 
                   <div class="form-footer">
                     <span class="card-meta" id="connDetectedIpHint">保存后原子写入 config.yaml</span>
-                    <button type="submit" class="btn btn--primary" id="saveConnectionBtn">保存连接模式</button>
+                    <div class="toolbar-row">
+                      <button type="button" class="btn" id="pushSpeakerTargetBtn" title="直接通过当前在线音箱连接推送新地址并重启，无需 SSH 密钥">一键推送到在线音箱</button>
+                      <button type="submit" class="btn btn--primary" id="saveConnectionBtn">保存连接模式</button>
+                    </div>
                   </div>
                 </form>
 

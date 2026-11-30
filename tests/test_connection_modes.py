@@ -275,3 +275,169 @@ def test_speaker_deployer_clear_tunnel_flag() -> None:
     remote_cmds = [argv[-1] for argv in ran_cmds]
     assert any("rm -f /data/xiaoai-agent/tunnel.conf" in c for c in remote_cmds)
     assert any("ws://192.168.1.10:4399" in c for c in remote_cmds)
+
+
+def test_one_step_up_launcher_auto_init_models_mode_switch_and_nas_compose(tmp_path: Path) -> None:
+    from xiao_speaker_assistant.launcher import ensure_config_and_models, run_interactive_up_wizard
+
+    cfg_path = tmp_path / "config.yaml"
+    models_downloaded: list[tuple[Path, list[str]]] = []
+
+    def fake_init(p: Path) -> int:
+        p.write_text(
+            yaml.safe_dump(
+                {
+                    "connection": {"mode": "lan_pc", "lan_port": 4399},
+                    "speech": {"models_dir": str(tmp_path / "empty_models")},
+                },
+                allow_unicode=True,
+            ),
+            encoding="utf-8",
+        )
+        return 0
+
+    def fake_download(models_dir: Path, keywords: list[str]) -> None:
+        models_downloaded.append((models_dir, keywords))
+
+    cfg = ensure_config_and_models(
+        cfg_path,
+        init_fn=fake_init,
+        download_fn=fake_download,
+    )
+    assert cfg_path.is_file()
+    assert len(models_downloaded) == 1
+
+    # 1. Interactive choice: LAN PC + auto SSH speaker switch
+    switched_calls: list[tuple[str, str, bool]] = []
+    answers = iter(["1", "192.168.1.88", "4399", "192.168.1.50", "y"])
+
+    def fake_ssh_switch(host: str, url: str, clear_tunnel: bool) -> tuple[bool, str]:
+        switched_calls.append((host, url, clear_tunnel))
+        return True, "ok"
+
+    # Simulate interactive TTY
+    import sys as _sys
+
+    orig_isatty = _sys.stdin.isatty
+    _sys.stdin.isatty = lambda: True  # type: ignore[method-assign]
+    try:
+        res_pc = run_interactive_up_wizard(
+            cfg,
+            cfg_path,
+            input_fn=lambda _p: next(answers),
+            out=lambda _s: None,
+            ssh_switch_fn=fake_ssh_switch,
+        )
+    finally:
+        _sys.stdin.isatty = orig_isatty  # type: ignore[method-assign]
+
+    assert res_pc["mode"] == "lan_pc"
+    assert res_pc["should_serve"] is True
+    assert res_pc["speaker_switched"] is True
+    assert switched_calls == [("192.168.1.50", "ws://192.168.1.88:4399", True)]
+    assert load_config(cfg_path).connection.lan_host == "192.168.1.88"
+
+    # 2. Non-interactive NAS mode generates docker-compose.nas.yml and does not block serving locally
+    cfg2 = load_config(cfg_path)
+    cfg2.connection.nas_host = "192.168.1.20"
+    res_nas = run_interactive_up_wizard(
+        cfg2,
+        cfg_path,
+        mode_override="lan_nas",
+        non_interactive=True,
+        out=lambda _s: None,
+    )
+    assert res_nas["mode"] == "lan_nas"
+    assert res_nas["should_serve"] is False
+    compose_file = res_nas["compose_path"]
+    assert isinstance(compose_file, Path) and compose_file.is_file()
+    compose_data = yaml.safe_load(compose_file.read_text(encoding="utf-8"))
+    assert "xiao-speaker-assistant" in compose_data["services"]
+
+
+def test_live_ws_push_speaker_target_endpoint_and_security(tmp_path: Path) -> None:
+    from xiao_speaker_assistant.voice.ws_server import SpeakerGateway
+
+    sent_payloads: list[str] = []
+
+    class FakeConn:
+        async def send(self, data: Any) -> None:
+            if isinstance(data, str):
+                sent_payloads.append(data)
+
+    async def scenario() -> None:
+        cfg = AppConfig()
+        cfg.connection.mode = "lan_pc"
+        cfg.connection.lan_host = "192.168.1.88"
+        cfg.connection.lan_port = 4399
+
+        gw = SpeakerGateway(cfg, on_query=lambda q: asyncio.sleep(0, result=q))
+        fake_conn = FakeConn()
+        gw._connections.add(fake_conn)
+
+        # Auto-reply to RPC immediately in background so wait_response=True resolves fast
+        orig_send = fake_conn.send
+
+        async def auto_ack_send(data: Any) -> None:
+            await orig_send(data)
+            if isinstance(data, str):
+                import json as _json
+
+                obj = _json.loads(data)
+                req = obj.get("Request") or {}
+                req_id = req.get("id")
+                if req_id:
+                    fut = gw._pending_rpc.get(fake_conn, {}).get(req_id)
+                    if fut is not None and not fut.done():
+                        fut.set_result({"id": req_id, "code": 0})
+
+        fake_conn.send = auto_ack_send  # type: ignore[method-assign]
+
+        srv = McpServer(
+            cfg,
+            memory_store=MemoryStore(tmp_path / "m.json"),
+            history_store=ConversationHistoryStore(tmp_path / "h.json"),
+            trace_store=TurnTraceStore(tmp_path / "t.json"),
+            console_password="pw",
+            on_push_speaker_target=lambda url, clear: gw.switch_speaker_endpoint(url, clear_tunnel=clear),
+            include_local_tools=True,
+        )
+        runner, port = await srv.start_http_server(host="127.0.0.1", port=0, console_password="pw")
+        base = f"http://127.0.0.1:{port}"
+        try:
+            async with httpx.AsyncClient() as client:
+                # Remote unauth & CSRF rejected
+                r_unauth = await client.post(
+                    f"{base}/api/connection/push-speaker",
+                    headers={"X-Forwarded-For": "203.0.113.1"},
+                    json={"server_url": "ws://192.168.1.88:4399"},
+                )
+                assert r_unauth.status_code == 401
+                r_csrf = await client.post(
+                    f"{base}/api/connection/push-speaker",
+                    headers={"Origin": "https://evil.example"},
+                    json={"server_url": "ws://192.168.1.88:4399"},
+                )
+                assert r_csrf.status_code == 403
+
+                # Reject placeholder or invalid URL
+                r_bad = await client.post(
+                    f"{base}/api/connection/push-speaker",
+                    json={"server_url": "ws://<电脑IP>:4399"},
+                )
+                assert r_bad.status_code == 400
+
+                # Valid push sends run_shell with server.txt update, tunnel.conf removal, and detached restart
+                r_ok = await client.post(
+                    f"{base}/api/connection/push-speaker",
+                    json={"server_url": "ws://192.168.1.88:4399", "clear_tunnel": True},
+                )
+                assert r_ok.status_code == 200
+                data = r_ok.json()
+                assert data["status"] == "switched"
+                assert data["acked"] is True
+                assert any("ws://192.168.1.88:4399" in s and "rm -f /data/xiaoai-agent/tunnel.conf" in s for s in sent_payloads)
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(scenario())
