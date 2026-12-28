@@ -1,5 +1,7 @@
 # Xiao Speaker Assistant
 
+[English](./README.en.md) | 简体中文
+
 将 **Xiaomi 智能音箱 Pro (`OH2P`, Type-C)** 接入 **常驻 AI 语音中枢**，支持 **`Hi Nomi` / `糯米糯米` 本地唤醒**、**全双工硬件 AEC 回声消除与随时插话打断**、**家庭声纹识别**、**多轮上下文对话**、**LLM + 预热 Edge-TTS + 跨网流式播报**、**可视化 Web 控制台与延迟 Trace 拆解**，并内置标准 MCP 工具集（天气、联网搜索、长期记忆、定时提醒、Outlook 邮件、浏览器、小红书 MCP 与本地文件）。
 
 ## 整体架构
